@@ -288,6 +288,12 @@ pub struct RumbleApp<B: UiBackend = crate::backend::NativeUiBackend> {
     /// fire with no pending round-trip) land as the Admin tab's inline
     /// error banner.
     admin_results_seen: u64,
+
+    /// "Autoconnect on launch" target deferred because the identity was
+    /// still locked at startup. Consumed (and the connect dispatched) as
+    /// soon as the unlock succeeds; a launch with an unlocked identity
+    /// dispatches directly from `new()` and never sets this.
+    pending_autoconnect: Option<String>,
 }
 
 impl<B: UiBackend> RumbleApp<B> {
@@ -376,7 +382,7 @@ impl<B: UiBackend> RumbleApp<B> {
         // re-decodes (evicted media scrolling back into view) land
         // without waiting for the next input event.
         let media_cache_repaint = backend.repaint_arc();
-        Self {
+        let mut app = Self {
             backend,
             identity,
             settings,
@@ -432,7 +438,27 @@ impl<B: UiBackend> RumbleApp<B> {
             prev_was_connected: false,
             kicked_dismissed: false,
             admin_results_seen: 0,
+            pending_autoconnect: None,
+        };
+
+        // "Autoconnect on launch": if the setting points at a saved
+        // server, dispatch a connect through the same path as clicking
+        // its row (so cert-trust and identity preconditions hold). A
+        // locked identity defers the connect until unlock succeeds (see
+        // `dispatch_wizard_outcome`); a missing identity (first run —
+        // the wizard is about to open) skips it entirely.
+        if let Some(addr) = app.settings.settings().auto_connect_addr.clone() {
+            if app.identity.needs_unlock() {
+                tracing::info!("autoconnect: deferring until identity unlock");
+                app.pending_autoconnect = Some(addr);
+            } else if app.identity.public_key().is_some() {
+                tracing::info!(addr = %addr, "autoconnect: connecting on launch");
+                app.connect_to_recent(&addr);
+            } else {
+                tracing::info!("autoconnect: skipped, no identity configured yet");
+            }
         }
+        app
     }
 }
 
@@ -1268,6 +1294,19 @@ impl<B: UiBackend> App for RumbleApp<B> {
                 }
                 return;
             }
+            ServerPickerOutcome::CancelConnect => {
+                self.backend.send(Command::CancelConnect);
+                return;
+            }
+            ServerPickerOutcome::CopyConnectionError => {
+                let snapshot = self.backend.state();
+                if let ConnectionState::ConnectionLost { error } | ConnectionState::Reconnecting { error, .. } =
+                    &snapshot.connection
+                {
+                    self.copy_to_clipboard(error.clone(), "Error copied to clipboard");
+                }
+                return;
+            }
         }
 
         // Cert acceptance prompt. The modal is rendered whenever
@@ -1754,6 +1793,13 @@ impl<B: UiBackend> RumbleApp<B> {
     /// for `server`. Bumps the entry's `last_used_unix` so the list
     /// re-sorts the next frame.
     fn connect_to_server(&mut self, server: &RecentServer) {
+        // A connect/reconnect is already in flight — rows render disabled,
+        // but guard against events that race the disable (double-click,
+        // keyboard activation) stacking a second attempt.
+        if self.backend.state().connection.is_connecting() {
+            tracing::debug!("connect_to_server: ignoring, a connect is already in flight");
+            return;
+        }
         let Some(public_key) = self.identity.public_key() else {
             self.backend.send(Command::LocalMessage {
                 text: "Cannot connect: No identity key configured. Please complete first-run setup.".to_string(),
@@ -2892,6 +2938,12 @@ impl<B: UiBackend> RumbleApp<B> {
                     self.backend.send(Command::LocalMessage {
                         text: "Identity unlocked.".to_string(),
                     });
+                    // A launch-time autoconnect that was waiting on the
+                    // locked identity can now proceed.
+                    if let Some(addr) = self.pending_autoconnect.take() {
+                        tracing::info!(addr = %addr, "autoconnect: identity unlocked, connecting");
+                        self.connect_to_recent(&addr);
+                    }
                 }
             }
         }
@@ -3214,10 +3266,10 @@ impl<B: UiBackend> RumbleApp<B> {
             s.keyboard = pending.keyboard.clone();
 
             // Autoconnect: only meaningful once we have a recent server
-            // to point at, so reuse the most-recent entry's address. If
-            // there isn't one yet we just store the flag intent by
-            // marking the username on whatever current addr we have —
-            // the actual auto-connect resolver runs at startup.
+            // to point at, so store the most-recent entry's address. At
+            // the next launch `RumbleApp::new` reads it and dispatches a
+            // connect (deferred until unlock when the identity is
+            // encrypted).
             if pending.autoconnect {
                 let target = s
                     .recent_servers
@@ -3526,6 +3578,7 @@ fn top_toolbar(state: &State, in_flight_uploads: usize, in_flight_downloads: usi
         ConnectionState::Connecting { server_addr } => badge(format!("Connecting to {server_addr}…")).warning(),
         ConnectionState::Connected { server_name, .. } => badge(server_name.clone()).success(),
         ConnectionState::ConnectionLost { error } => badge(format!("Connection lost: {error}")).destructive(),
+        ConnectionState::Reconnecting { attempt, .. } => badge(format!("Reconnecting… (attempt {attempt})")).warning(),
         ConnectionState::CertificatePending { cert_info } => {
             badge(format!("Cert pending: {}", cert_info.server_name)).warning()
         }

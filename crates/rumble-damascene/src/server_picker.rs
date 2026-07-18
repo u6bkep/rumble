@@ -136,6 +136,12 @@ pub enum ServerPickerOutcome {
     Save,
     /// User clicked "Save & Connect" in the form.
     SaveAndConnect,
+    /// User clicked Cancel on the in-flight-connect / reconnecting
+    /// banner — App should send `Command::CancelConnect`.
+    CancelConnect,
+    /// User clicked Copy on the connection-lost banner — App should
+    /// copy the current connection error to the clipboard.
+    CopyConnectionError,
 }
 
 // ============================================================
@@ -160,6 +166,11 @@ const KEY_REMOVE_MODAL: &str = "server_remove";
 const KEY_REMOVE_DISMISS: &str = "server_remove:dismiss";
 const KEY_REMOVE_CANCEL: &str = "server_remove:cancel";
 const KEY_REMOVE_CONFIRM: &str = "server_remove:confirm";
+
+/// Cancel button on the "Connecting…" / "Reconnecting…" status banner.
+const KEY_CANCEL_CONNECT: &str = "server:cancel_connect";
+/// Copy button on the "Connection lost" status banner.
+const KEY_COPY_CONN_ERROR: &str = "server:copy_conn_error";
 
 const KEY_FORM_DISMISS: &str = "server_form:dismiss";
 const KEY_FORM_CANCEL: &str = "server_form:cancel";
@@ -232,11 +243,59 @@ pub fn render_center(state: &State, recent_servers: &[RecentServer], kicked: Opt
     // taking up the same space.
     let status_banner: Option<El> = match &state.connection {
         ConnectionState::Disconnected => None,
-        ConnectionState::Connecting { server_addr } => Some(text(format!("Connecting to {server_addr}...")).muted()),
+        ConnectionState::Connecting { server_addr } => Some(
+            row([
+                spinner().small(),
+                text(format!("Connecting to {server_addr}…")).muted(),
+                spacer(),
+                button("Cancel").key(KEY_CANCEL_CONNECT),
+            ])
+            .gap(tokens::SPACE_2)
+            .align(Align::Center)
+            .width(Size::Fill(1.0)),
+        ),
+        ConnectionState::Reconnecting {
+            server_addr,
+            attempt,
+            error,
+        } => {
+            let mut lines: Vec<El> = vec![
+                text(format!("Reconnecting to {server_addr}… (attempt {attempt})"))
+                    .text_color(tokens::WARNING)
+                    .wrap_text(),
+            ];
+            if !error.is_empty() {
+                lines.push(
+                    text(format!("Connection lost: {error}"))
+                        .muted()
+                        .font_size(tokens::TEXT_XS.size)
+                        .wrap_text(),
+                );
+            }
+            Some(
+                row([
+                    spinner().small(),
+                    column(lines).gap(tokens::SPACE_1).width(Size::Fill(1.0)),
+                    button("Cancel").key(KEY_CANCEL_CONNECT),
+                ])
+                .gap(tokens::SPACE_2)
+                .align(Align::Center)
+                .width(Size::Fill(1.0)),
+            )
+        }
         ConnectionState::ConnectionLost { error } => Some(
-            text(format!("Connection lost: {error}"))
-                .text_color(tokens::DESTRUCTIVE)
-                .wrap_text(),
+            row([
+                text(format!("Connection lost: {error}"))
+                    .text_color(tokens::DESTRUCTIVE)
+                    .wrap_text()
+                    .width(Size::Fill(1.0)),
+                button("Copy")
+                    .key(KEY_COPY_CONN_ERROR)
+                    .tooltip("Copy the full error to the clipboard"),
+            ])
+            .gap(tokens::SPACE_2)
+            .align(Align::Center)
+            .width(Size::Fill(1.0)),
         ),
         ConnectionState::CertificatePending { cert_info } => Some(
             text(format!("Certificate pending for {}", cert_info.server_name))
@@ -245,6 +304,10 @@ pub fn render_center(state: &State, recent_servers: &[RecentServer], kicked: Opt
         ),
         ConnectionState::Connected { .. } => unreachable!("server picker only renders while disconnected"),
     };
+
+    // While a connect/reconnect is in flight, saved-server rows must not
+    // dispatch another connect — the banner's Cancel is the way out.
+    let busy = state.connection.is_connecting();
 
     let header = row([
         text("Servers").title(),
@@ -276,7 +339,10 @@ pub fn render_center(state: &State, recent_servers: &[RecentServer], kicked: Opt
     } else {
         let mut order: Vec<usize> = (0..recent_servers.len()).collect();
         order.sort_by(|&a, &b| recent_servers[b].last_used_unix.cmp(&recent_servers[a].last_used_unix));
-        let rows: Vec<El> = order.into_iter().map(|idx| server_row(&recent_servers[idx])).collect();
+        let rows: Vec<El> = order
+            .into_iter()
+            .map(|idx| server_row(&recent_servers[idx], busy))
+            .collect();
         scroll([item_group(rows)])
             .padding(Sides::xy(tokens::SPACE_4, tokens::SPACE_2))
             .width(Size::Fill(1.0))
@@ -304,7 +370,7 @@ pub fn render_center(state: &State, recent_servers: &[RecentServer], kicked: Opt
     column(children).width(Size::Fill(1.0)).height(Size::Fill(1.0))
 }
 
-fn server_row(server: &RecentServer) -> El {
+fn server_row(server: &RecentServer, busy: bool) -> El {
     let title = if server.label.is_empty() {
         server.addr.clone()
     } else {
@@ -334,12 +400,17 @@ fn server_row(server: &RecentServer) -> El {
     // is a focusable icon_button, so the menu stays keyboard-reachable
     // (Tab to the trigger, Enter/Space to open, then Tab/Enter within
     // the menu items).
+    let connect_btn = button("Connect")
+        .key(format!("{KEY_CONNECT_PREFIX}{}", server.addr))
+        .primary();
+    // Disabled while a connect/reconnect is already in flight so a
+    // re-click (or a click on another row) can't stack a second attempt.
+    let connect_btn = if busy { connect_btn.disabled() } else { connect_btn };
+
     item([
         item_content([item_title(title), item_description(subtitle)]),
         item_actions([
-            button("Connect")
-                .key(format!("{KEY_CONNECT_PREFIX}{}", server.addr))
-                .primary(),
+            connect_btn,
             icon_button("more-horizontal")
                 .key(format!("{KEY_MENU_PREFIX}{}", server.addr))
                 .ghost()
@@ -483,6 +554,12 @@ pub fn handle_event(state: &mut ServerPickerState, event: &UiEvent, selection: &
     }
     if let Some(addr) = parse_addr_route(event, KEY_CONNECT_PREFIX) {
         return ServerPickerOutcome::ConnectRecent(addr);
+    }
+    if event.is_click_or_activate(KEY_CANCEL_CONNECT) {
+        return ServerPickerOutcome::CancelConnect;
+    }
+    if event.is_click_or_activate(KEY_COPY_CONN_ERROR) {
+        return ServerPickerOutcome::CopyConnectionError;
     }
     // "…" trigger toggles the row overflow menu.
     if let Some(addr) = parse_addr_route(event, KEY_MENU_PREFIX) {

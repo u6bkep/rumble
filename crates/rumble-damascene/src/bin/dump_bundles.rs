@@ -98,6 +98,10 @@ enum Scene {
     RemoveServerConfirm,
     /// Connection in progress.
     Connecting,
+    /// Auto-reconnect in progress after an unexpected connection loss —
+    /// exercises the picker's reconnecting banner (spinner + attempt
+    /// counter + last error + Cancel) and the disabled Connect rows.
+    Reconnecting,
     /// Live session: rooms, users, chat — exercises the full shell.
     Connected,
     /// Live session with the local user actively transmitting voice —
@@ -239,6 +243,7 @@ impl Scene {
         Scene::EditServerModal,
         Scene::RemoveServerConfirm,
         Scene::Connecting,
+        Scene::Reconnecting,
         Scene::Connected,
         Scene::ConnectedSelfTalking,
         Scene::ConnectedUserStates,
@@ -293,6 +298,7 @@ impl Scene {
             Scene::EditServerModal => "edit_server_modal",
             Scene::RemoveServerConfirm => "remove_server_confirm",
             Scene::Connecting => "connecting",
+            Scene::Reconnecting => "reconnecting",
             Scene::Connected => "connected",
             Scene::ConnectedSelfTalking => "connected_self_talking",
             Scene::ConnectedUserStates => "connected_user_states",
@@ -350,6 +356,14 @@ impl Scene {
             Scene::Connecting => State {
                 connection: ConnectionState::Connecting {
                     server_addr: "rumble.example:5000".into(),
+                },
+                ..State::default()
+            },
+            Scene::Reconnecting => State {
+                connection: ConnectionState::Reconnecting {
+                    server_addr: "rumble.example:5000".into(),
+                    attempt: 3,
+                    error: "Connection closed".into(),
                 },
                 ..State::default()
             },
@@ -570,6 +584,11 @@ impl Scene {
     fn drive_setup(self, app: &mut RumbleApp<MockBackend>) {
         match self {
             Scene::Disconnected => {
+                app.set_recent_servers_for_test(demo_recent_servers());
+            }
+            // Seed saved servers so the disabled Connect rows under the
+            // reconnecting banner are captured.
+            Scene::Reconnecting => {
                 app.set_recent_servers_for_test(demo_recent_servers());
             }
             Scene::DisconnectedEmpty => {
