@@ -809,6 +809,51 @@ impl TestClient {
         }
     }
 
+    /// Send a MoveUser message (move another user to a room).
+    async fn move_user(&mut self, target_user_id: u64, room_uuid: uuid::Uuid) -> Result<()> {
+        let env = Envelope {
+            state_hash: Vec::new(),
+            payload: Some(Payload::MoveUser(proto::MoveUser {
+                target_user_id,
+                room_id: Some(room_id_from_uuid(room_uuid)),
+            })),
+        };
+        let frame = encode_frame(&env);
+        self.send.write_all(&frame).await?;
+        Ok(())
+    }
+
+    /// Wait for a PermissionDenied message, processing state updates meanwhile.
+    async fn wait_for_permission_denied(&mut self, timeout: Duration) -> Result<Option<proto::PermissionDenied>> {
+        let deadline = std::time::Instant::now() + timeout;
+
+        while std::time::Instant::now() < deadline {
+            let mut chunk = [0u8; 4096];
+            match tokio::time::timeout(Duration::from_millis(50), self.recv.read(&mut chunk)).await {
+                Ok(Ok(Some(n))) => {
+                    self.buf.extend_from_slice(&chunk[..n]);
+                    while let Some(frame) = try_decode_frame(&mut self.buf) {
+                        if let Ok(env) = Envelope::decode(&*frame) {
+                            match env.payload {
+                                Some(Payload::PermissionDenied(pd)) => {
+                                    return Ok(Some(pd));
+                                }
+                                other => self.handle_envelope(Envelope {
+                                    state_hash: Vec::new(),
+                                    payload: other,
+                                }),
+                            }
+                        }
+                    }
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(_)) => break,
+                Err(_) => {} // timeout, continue
+            }
+        }
+        Ok(None)
+    }
+
     /// Send a RegisterUser message for a target user.
     async fn register_user(&mut self, target_user_id: u64) -> Result<()> {
         let env = Envelope {
@@ -2221,4 +2266,155 @@ async fn file_relay_fetch_unknown_id_returns_not_found() {
         matches!(outcome, FetchOutcome::NotFound),
         "unknown id should be NotFound, got {outcome:?}"
     );
+}
+
+// =============================================================================
+// MoveUser (admin move) Tests
+// =============================================================================
+
+/// Seed the given public key into the `admin` group via the server CLI
+/// (offline, before the server starts) so the session authenticates with
+/// admin permissions.
+fn seed_admin(data_dir: &std::path::Path, public_key: &[u8; 32]) {
+    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, public_key);
+    let out = Command::new(env!("CARGO_BIN_EXE_server"))
+        .env("RUMBLE_NO_CONFIG", "1")
+        .env("RUMBLE_DATA_DIR", data_dir)
+        .args(["add-admin", &b64])
+        .output()
+        .expect("failed to run server add-admin");
+    assert!(
+        out.status.success(),
+        "add-admin failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// An admin holding MOVE_USER moves another user into a room: the mover
+/// gets a success CommandResult and the move state-syncs to every client.
+/// Also pins the new stable-identity field: synced users carry their
+/// long-term public key.
+#[tokio::test]
+async fn test_move_user_authorized_moves_target_and_syncs() {
+    let data_dir = tempfile::tempdir().expect("temp data dir");
+    let admin_key = random_signing_key();
+    seed_admin(data_dir.path(), &admin_key.verifying_key().to_bytes());
+
+    let port = next_test_port();
+    let server = start_server_with_options(port, Some(data_dir.path().to_str().unwrap()), None);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let addr = format!("127.0.0.1:{}", port);
+
+    let mut admin = TestClient::connect_with_key(&addr, "admin", admin_key, None, &server.cert_path)
+        .await
+        .unwrap();
+    let mut bob = TestClient::connect(&addr, "bob", &server.cert_path).await.unwrap();
+    let bob_key = bob.signing_key().verifying_key().to_bytes();
+
+    // Stable identity on the wire: every synced human user carries their
+    // long-term public key.
+    bob.process_messages(Duration::from_millis(300)).await.unwrap();
+    let bob_entry = bob
+        .users()
+        .iter()
+        .find(|u| u.user_id.as_ref().map(|id| id.value) == Some(bob.user_id()))
+        .expect("bob sees himself");
+    assert_eq!(
+        bob_entry.public_key.as_deref(),
+        Some(bob_key.as_slice()),
+        "synced users must carry their long-term public key"
+    );
+
+    // Admin creates the destination room.
+    admin.create_room("Target").await.unwrap();
+    admin.process_messages(Duration::from_millis(500)).await.unwrap();
+    let room_uuid = admin
+        .rooms()
+        .iter()
+        .find(|r| r.name == "Target")
+        .and_then(|r| r.id.as_ref())
+        .and_then(uuid_from_room_id)
+        .expect("created room visible to admin");
+
+    // Move bob into it.
+    admin.move_user(bob.user_id(), room_uuid).await.unwrap();
+    let cr = admin
+        .wait_for_command_result(Duration::from_secs(2))
+        .await
+        .unwrap()
+        .expect("expected a CommandResult for MoveUser");
+    assert_eq!(cr.command, "MoveUser");
+    assert!(cr.success, "authorized move must succeed: {}", cr.message);
+
+    // Both sides converge on bob's new room via state sync.
+    admin.process_messages(Duration::from_millis(500)).await.unwrap();
+    bob.process_messages(Duration::from_millis(500)).await.unwrap();
+    for (who, users) in [("admin", admin.users()), ("bob", bob.users())] {
+        let entry = users
+            .iter()
+            .find(|u| u.user_id.as_ref().map(|id| id.value) == Some(bob.user_id()))
+            .unwrap_or_else(|| panic!("{who} lost sight of bob"));
+        assert_eq!(
+            entry.current_room.as_ref().and_then(uuid_from_room_id),
+            Some(room_uuid),
+            "{who}'s state must show bob in the destination room"
+        );
+    }
+
+    admin.close();
+    bob.close();
+}
+
+/// A default-group user lacks MOVE_USER: the move is rejected with
+/// PermissionDenied and the target stays where they were.
+#[tokio::test]
+async fn test_move_user_unauthorized_rejected() {
+    let port = next_test_port();
+    let server = start_server(port);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let addr = format!("127.0.0.1:{}", port);
+
+    let mut alice = TestClient::connect(&addr, "alice", &server.cert_path).await.unwrap();
+    let mut bob = TestClient::connect(&addr, "bob", &server.cert_path).await.unwrap();
+
+    // Default users may create rooms — the gate under test is MOVE_USER,
+    // not MAKE_ROOM.
+    alice.create_room("Lounge").await.unwrap();
+    alice.process_messages(Duration::from_millis(500)).await.unwrap();
+    let room_uuid = alice
+        .rooms()
+        .iter()
+        .find(|r| r.name == "Lounge")
+        .and_then(|r| r.id.as_ref())
+        .and_then(uuid_from_room_id)
+        .expect("created room visible");
+
+    alice.move_user(bob.user_id(), room_uuid).await.unwrap();
+    let denied = alice
+        .wait_for_permission_denied(Duration::from_secs(2))
+        .await
+        .unwrap()
+        .expect("unauthorized MoveUser must produce PermissionDenied");
+    assert_eq!(
+        denied.required_permission & 0x040,
+        0x040,
+        "denial must name the MOVE_USER bit, got {:#x}",
+        denied.required_permission
+    );
+
+    // Bob never moved.
+    bob.process_messages(Duration::from_millis(500)).await.unwrap();
+    let entry = bob
+        .users()
+        .iter()
+        .find(|u| u.user_id.as_ref().map(|id| id.value) == Some(bob.user_id()))
+        .expect("bob sees himself");
+    assert_eq!(
+        entry.current_room.as_ref().and_then(uuid_from_room_id),
+        Some(uuid::Uuid::nil()),
+        "rejected move must leave the target in place"
+    );
+
+    alice.close();
+    bob.close();
 }

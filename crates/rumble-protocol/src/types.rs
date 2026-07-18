@@ -186,6 +186,15 @@ pub struct User {
     /// "bot"). `None` for humans — this Option is semantic, not wire
     /// ceremony.
     pub label: Option<String>,
+    /// Long-term Ed25519 public key — the *stable* identity for
+    /// client-side persistence across sessions (`user_id` is a
+    /// transient session id). Always `Some` for authenticated humans;
+    /// `None` for controller-owned participants (bridge/bot users),
+    /// which have no key of their own. Validated to exactly 32 bytes
+    /// at the wire boundary (a malformed key becomes `None` rather than
+    /// dropping the whole user — the user is still deliverable, just
+    /// not persistable).
+    pub public_key: Option<[u8; 32]>,
 }
 
 impl User {
@@ -210,9 +219,14 @@ impl User {
             is_elevated: p.is_elevated,
             groups: p.groups,
             label: p.label,
+            public_key: p.public_key.as_deref().and_then(|k| <[u8; 32]>::try_from(k).ok()),
         })
     }
 
+    /// Convert to the wire type. Like [`Room::to_proto`], this is the
+    /// canonical wire encoding consumed by the BLAKE3 state hash on
+    /// both sides — an absent key encodes as an absent field, never as
+    /// empty bytes.
     pub fn to_proto(&self) -> proto::User {
         proto::User {
             user_id: Some(proto::UserId { value: self.user_id }),
@@ -224,6 +238,7 @@ impl User {
             is_elevated: self.is_elevated,
             groups: self.groups.clone(),
             label: self.label.clone(),
+            public_key: self.public_key.map(|k| k.to_vec()),
         }
     }
 }
@@ -409,6 +424,49 @@ mod tests {
             ..Default::default()
         };
         assert!(User::from_proto(p).is_none());
+    }
+
+    #[test]
+    fn user_public_key_round_trips() {
+        let user = User {
+            user_id: 7,
+            username: "alice".into(),
+            current_room: ROOT_ROOM_UUID,
+            is_muted: false,
+            is_deafened: false,
+            server_muted: false,
+            is_elevated: false,
+            groups: vec![],
+            label: None,
+            public_key: Some([9u8; 32]),
+        };
+        let p = user.to_proto();
+        assert_eq!(p.public_key.as_deref(), Some([9u8; 32].as_slice()));
+        assert_eq!(User::from_proto(p).unwrap(), user);
+
+        // Keyless (participant) user: absent on the wire, None back.
+        let keyless = User {
+            public_key: None,
+            label: Some("Mumble".into()),
+            ..user
+        };
+        let p = keyless.to_proto();
+        assert_eq!(p.public_key, None);
+        assert_eq!(User::from_proto(p).unwrap(), keyless);
+    }
+
+    /// A malformed key length must not drop the user (they're still
+    /// deliverable) — it degrades to "no stable identity".
+    #[test]
+    fn user_malformed_public_key_degrades_to_none() {
+        let p = proto::User {
+            user_id: Some(proto::UserId { value: 1 }),
+            username: "bob".into(),
+            public_key: Some(vec![1u8; 31]),
+            ..Default::default()
+        };
+        let u = User::from_proto(p).unwrap();
+        assert_eq!(u.public_key, None);
     }
 
     #[test]

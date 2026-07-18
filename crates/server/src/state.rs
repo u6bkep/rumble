@@ -1060,6 +1060,10 @@ impl ServerState {
                 is_elevated: member.is_superuser(),
                 groups: member.identity.groups().await,
                 label: member.identity.label.clone(),
+                // Stable identity: the long-term key this session
+                // authenticated with. Controller-owned participants have
+                // no session (and no key of their own) → None.
+                public_key: self.get_user_public_key(uid),
             });
         }
         users

@@ -78,10 +78,10 @@ present in the proto, grouped by direction/role:
 - `RegisterUser register_user = 40`, `UnregisterUser unregister_user = 41` (C→S)
 - `CommandResult command_result = 42` (S→C generic success/failure response)
 
-**ACL (80-92)**
+**ACL (80-94)**
 - C→S: `KickUser = 80`, `BanUser = 81`, `SetServerMute = 83`, `Elevate = 84`,
   `CreateGroup = 85`, `DeleteGroup = 86`, `ModifyGroup = 87`, `SetUserGroup = 88`,
-  `SetRoomAcl = 89`
+  `SetRoomAcl = 89`, `ToggleGroupPermission = 93`, `MoveUser = 94`
 - S→C: `PermissionDenied = 91`, `UserKicked = 92`
 
 **Controller / Participant (70-76)** — an out-of-process extension (e.g. the Mumble

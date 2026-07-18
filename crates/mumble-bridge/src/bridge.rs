@@ -1490,6 +1490,7 @@ mod tests {
             is_elevated: false,
             groups: Vec::new(),
             label: None,
+            public_key: None,
         }
     }
 

@@ -406,6 +406,7 @@ mod state_hash_tests {
             is_elevated: false,
             groups: vec![],
             label: None,
+            public_key: None,
         }
     }
 
@@ -475,6 +476,28 @@ mod state_hash_tests {
             compute_server_state_hash(&base),
             compute_server_state_hash(&with_groups),
             "group definitions must not influence the state hash"
+        );
+    }
+
+    /// `User.public_key` is part of the hashed state (it rides in the
+    /// canonical `User` encoding), so server and client must both carry
+    /// it or their hashes diverge. An absent key must hash identically
+    /// to the pre-field encoding — that's what keeps the pinned-value
+    /// test below stable.
+    #[test]
+    fn state_hash_covers_user_public_key() {
+        let base = proto::ServerState {
+            rooms: vec![room(1, "Root")],
+            users: vec![user(1, "alice")],
+            groups: vec![],
+            slash_commands: vec![],
+        };
+        let mut keyed = base.clone();
+        keyed.users[0].public_key = Some(vec![7u8; 32]);
+        assert_ne!(
+            compute_server_state_hash(&base),
+            compute_server_state_hash(&keyed),
+            "a user's public key must influence the state hash"
         );
     }
 

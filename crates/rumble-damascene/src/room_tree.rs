@@ -1,9 +1,10 @@
 //! Room tree view: hierarchical rooms with users inlined as leaves,
 //! single-click select / double-click join, right-click context menus
 //! for rooms and users (also reachable through each row's trailing
-//! hover-revealed "⋯" button), drag-and-drop reparenting (room → room)
-//! and drag-yourself-to-join (self-user → room), plus the confirmation
-//! modals those two drag flows fall into. The pane header carries a
+//! hover-revealed "⋯" button), drag-and-drop reparenting (room → room),
+//! drag-yourself-to-join (self-user → room), and drag-to-move-user
+//! (remote user → room, gated on `MOVE_USER`), plus the confirmation
+//! modals the reparent drag falls into. The pane header carries a
 //! "+" affordance for creating root-level rooms (gated on `MAKE_ROOM`
 //! at the Root room), and the room menu's "Move to…" opens the
 //! destination picker in [`crate::move_room`].
@@ -180,11 +181,14 @@ pub(crate) enum TreeDragSource {
     /// fires `Command::JoinRoom` directly — joining is reversible and
     /// matches the standard "drag yourself" UX (Discord, Mumble), so
     /// no confirmation modal.
-    ///
-    /// We deliberately do **not** allow dragging *other* users: the
-    /// protocol has no admin-move-user command (only `MoveRoom`), so
-    /// the drag would have nothing to dispatch.
     SelfUser,
+    /// A *remote* user is being dragged onto another room (the Mumble
+    /// admin-move gesture). On drop, fires `Command::MoveUser`. Armed
+    /// only when the viewer plausibly holds `MOVE_USER` in the user's
+    /// current room; the server is the final authority (it additionally
+    /// checks the destination side), so a denial surfaces via the
+    /// normal `CommandResult` path.
+    User(u64),
 }
 
 #[derive(Clone, Debug)]
@@ -1161,10 +1165,17 @@ fn handle_drag_event(
     {
         let source = if let Some(room_id) = parse_room_route_key(key) {
             Some(TreeDragSource::Room(room_id))
-        } else if let Some((user_id, _)) = parse_user_route_key(key)
-            && app_state.my_user_id == Some(user_id)
-        {
-            Some(TreeDragSource::SelfUser)
+        } else if let Some((user_id, room_id)) = parse_user_route_key(key) {
+            if app_state.my_user_id == Some(user_id) {
+                Some(TreeDragSource::SelfUser)
+            } else if room_perms(app_state, room_id).contains(Permissions::MOVE_USER) {
+                // Client-side plausibility gate: MOVE_USER in the room the
+                // user's row rendered in. Re-checked at drop time; the
+                // server is the final authority either way.
+                Some(TreeDragSource::User(user_id))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1236,6 +1247,28 @@ fn handle_drag_event(
                 if app_state.my_room_id != Some(target) {
                     state.selected_room_id = Some(target);
                     return Some(RoomTreeOutcome::join(target));
+                }
+                return Some(RoomTreeOutcome::Handled);
+            }
+            TreeDragSource::User(user_id) => {
+                // Re-resolve the user's *current* room at drop time (they
+                // may have moved mid-drag) and re-check MOVE_USER there so
+                // a stale drag can't fire an obviously-unauthorized move.
+                // Dropping onto their current room is a no-op. The server
+                // still owns the destination-side half of the check.
+                let current = app_state
+                    .users
+                    .iter()
+                    .find(|u| u.user_id == user_id)
+                    .map(|u| u.current_room);
+                if let Some(current) = current
+                    && current != target
+                    && room_perms(app_state, current).contains(Permissions::MOVE_USER)
+                {
+                    return Some(RoomTreeOutcome::one(Command::MoveUser {
+                        target_user_id: user_id,
+                        room_id: target,
+                    }));
                 }
                 return Some(RoomTreeOutcome::Handled);
             }

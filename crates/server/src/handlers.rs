@@ -249,6 +249,12 @@ pub async fn handle_envelope(
             }
             handle_set_server_mute(ssm, sender, state, persistence.clone()).await?;
         }
+        Some(Payload::MoveUser(mu)) => {
+            if !sender.authenticated.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            handle_move_user(mu, sender, state, persistence).await?;
+        }
         Some(Payload::Elevate(elev)) => {
             if !sender.authenticated.load(Ordering::SeqCst) {
                 return Ok(());
@@ -641,6 +647,7 @@ async fn handle_authenticate(
                 is_elevated: false,
                 groups: sender.identity.groups().await,
                 label: None,
+                public_key: state.get_user_public_key(sender.user_id).map(|k| k.to_vec()),
             }),
         }),
     )
@@ -2295,6 +2302,138 @@ async fn handle_set_server_mute(
     .await
 }
 
+/// Handle MoveUser — move another user to a different room (moderation).
+///
+/// Permission model mirrors Mumble's Move semantics
+/// (reference/mumble/src/murmur/Messages.cpp, `UserState` handler):
+///
+/// 1. the sender needs `MOVE_USER` in the target's *current* room, and
+/// 2. `MOVE_USER` in the destination **or** the moved user must
+///    themselves hold `ENTER` there — you can always send someone to a
+///    room they could have joined on their own, but pulling them into a
+///    restricted room requires Move authority *there* too.
+///
+/// The moved user gets the standard room-change treatment: `UserMoved`
+/// broadcast, last-room persistence, and SPEAK-denied auto-server-mute
+/// exactly as if they had joined the room themselves.
+async fn handle_move_user(
+    mu: proto::MoveUser,
+    sender: Arc<ClientHandle>,
+    state: Arc<ServerState>,
+    persistence: Arc<Persistence>,
+) -> Result<()> {
+    let target_user_id = mu.target_user_id;
+    let Some(dest) = mu.room_id.as_ref().and_then(uuid_from_room_id) else {
+        return send_command_result(&sender, "MoveUser", false, "Malformed destination room id").await;
+    };
+
+    // Self-moves go through JoinRoom (different permission model: ENTER).
+    if target_user_id == sender.user_id {
+        return send_command_result(&sender, "MoveUser", false, "Use JoinRoom to move yourself").await;
+    }
+
+    // Target must be a live client. Controller-driven participants are
+    // driven by their controller (MoveParticipant) — same restriction as
+    // SetServerMute.
+    let target_client = match state.get_client(target_user_id) {
+        Some(c) => c,
+        None => {
+            let reason = if state.get_member(target_user_id).is_some() {
+                "Cannot move a controller-driven participant directly; moderate it through its controller"
+            } else {
+                "User not found"
+            };
+            return send_command_result(&sender, "MoveUser", false, reason).await;
+        }
+    };
+
+    let current_room = state.get_user_room(target_user_id).await.unwrap_or(ROOT_ROOM_UUID);
+    if current_room == dest {
+        return send_command_result(&sender, "MoveUser", false, "User is already in that room").await;
+    }
+
+    let rooms = state.get_rooms().await;
+    let Some(room_name) = rooms.iter().find(|r| r.id == dest).map(|r| r.name.clone()) else {
+        return send_command_result(&sender, "MoveUser", false, "Room not found").await;
+    };
+
+    // Check 1: MOVE_USER in the target's current room.
+    if let Err(denied) =
+        acl::check_permission(&state, &sender, current_room, Permissions::MOVE_USER, &persistence).await
+    {
+        send_permission_denied(&sender, denied).await?;
+        return Ok(());
+    }
+
+    // Check 2: MOVE_USER in the destination, or the target holds ENTER there.
+    // (target_dest_perms is reused below for the SPEAK auto-mute check.)
+    let sender_dest_perms = acl::evaluate_user_permissions(&state, &sender, dest, &persistence).await;
+    let target_dest_perms = acl::evaluate_user_permissions(&state, &target_client, dest, &persistence).await;
+    if !sender_dest_perms.contains(Permissions::MOVE_USER) && !target_dest_perms.contains(Permissions::ENTER) {
+        send_permission_denied(
+            &sender,
+            proto::PermissionDenied {
+                required_permission: Permissions::MOVE_USER.bits(),
+                room_id: dest.as_bytes().to_vec(),
+                message: "You need Move in the destination room (or the user must be allowed to enter it)".to_string(),
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+
+    state.set_user_room(target_user_id, dest).await;
+
+    // SPEAK-denied auto-server-mute, exactly as if the target joined the
+    // room themselves (see handle_join_room).
+    let speak_denied = !target_dest_perms.contains(Permissions::SPEAK);
+    let manually_muted = target_client.manually_server_muted.load(Ordering::Relaxed);
+    let should_server_mute = speak_denied || manually_muted;
+    let was_server_muted = target_client.server_muted.swap(should_server_mute, Ordering::Relaxed);
+    if should_server_mute != was_server_muted {
+        let status = state.get_user_status(target_user_id).await;
+        broadcast_state_update(
+            &state,
+            proto::state_update::Update::UserStatusChanged(proto::UserStatusChanged {
+                user_id: Some(proto::UserId { value: target_user_id }),
+                is_muted: status.is_muted,
+                is_deafened: status.is_deafened,
+                server_muted: should_server_mute,
+                is_elevated: target_client.is_superuser.load(Ordering::Relaxed),
+            }),
+        )
+        .await?;
+    }
+
+    // Save last room for registered users — the move is their new "last
+    // room" the same as a self-join.
+    if let Some(public_key) = state.get_user_public_key(target_user_id)
+        && persistence.is_registered(&public_key)
+        && let Err(e) = persistence.update_user_last_room(&public_key, Some(dest.into_bytes()))
+    {
+        warn!("Failed to save moved user's last room: {e}");
+    }
+
+    broadcast_state_update(
+        &state,
+        proto::state_update::Update::UserMoved(proto::UserMoved {
+            user_id: Some(proto::UserId { value: target_user_id }),
+            to_room_id: Some(room_id_from_uuid(dest)),
+        }),
+    )
+    .await?;
+
+    let target_username = target_client.get_username().await;
+    info!(target = %target_username, dest = %dest, by = sender.user_id, "MoveUser");
+    send_command_result(
+        &sender,
+        "MoveUser",
+        true,
+        &format!("Moved '{}' to '{}'", target_username, room_name),
+    )
+    .await
+}
+
 /// Handle Elevate - elevate to superuser via sudo password.
 async fn handle_elevate(
     elev: proto::Elevate,
@@ -2663,6 +2802,8 @@ pub(crate) async fn create_participant(
                     is_elevated: false,
                     groups,
                     label,
+                    // Participants are keyless — no long-term identity.
+                    public_key: None,
                 }),
             }),
         )
@@ -2732,6 +2873,8 @@ pub(crate) async fn move_participant_to_room(state: &Arc<ServerState>, user_id: 
                     is_elevated: status.is_elevated,
                     groups: member.identity.groups().await,
                     label: member.identity.label.clone(),
+                    // Participants are keyless — no long-term identity.
+                    public_key: None,
                 }),
             }),
         )
