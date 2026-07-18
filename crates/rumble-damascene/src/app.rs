@@ -1503,7 +1503,7 @@ impl<B: UiBackend> App for RumbleApp<B> {
     /// The `block_pointer` panel already occludes the chat list, so the
     /// wheel never falls through to scroll it.
     fn drain_viewport_requests(&mut self) -> Vec<damascene_core::viewport::ViewportRequest> {
-        use damascene_core::viewport::ViewportRequest;
+        use damascene_core::viewport::{ViewportBehavior, ViewportRequest};
         let Some(req) = self.lightbox_view_request.take() else {
             return Vec::new();
         };
@@ -1513,8 +1513,15 @@ impl<B: UiBackend> App for RumbleApp<B> {
         }
         let key = chat::KEY_LIGHTBOX_IMAGE.to_string();
         vec![match req {
-            chat::LightboxViewReq::Fit => ViewportRequest::FitContent { key, padding: 0.0 },
-            chat::LightboxViewReq::Reset => ViewportRequest::ResetView { key },
+            chat::LightboxViewReq::Fit => ViewportRequest::FitContent {
+                key,
+                padding: 0.0,
+                behavior: ViewportBehavior::default(),
+            },
+            chat::LightboxViewReq::Reset => ViewportRequest::ResetView {
+                key,
+                behavior: ViewportBehavior::default(),
+            },
         }]
     }
 }

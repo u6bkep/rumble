@@ -42,11 +42,11 @@ rand = "0.10.0-rc.3"
 # default-features = false so per-crate consumers can opt out of bundled fonts
 # (issue #49 / e4237ca). Desktop clients re-enable default_fonts explicitly;
 # rumble-admin-web opts out of NotoColorEmoji (~10 MB) to shrink the wasm bundle.
-damascene-core = { git = "https://github.com/computer-whisperer/damascene", rev = "45e091f778f25da95ff800e34b6f20f5b7422ed2", default-features = false }
-damascene-markdown = { git = "https://github.com/computer-whisperer/damascene", rev = "45e091f778f25da95ff800e34b6f20f5b7422ed2" }
-damascene-wgpu = { git = "https://github.com/computer-whisperer/damascene", rev = "45e091f778f25da95ff800e34b6f20f5b7422ed2" }
-damascene-web = { git = "https://github.com/computer-whisperer/damascene", rev = "45e091f778f25da95ff800e34b6f20f5b7422ed2", default-features = false }
-damascene-winit-wgpu = { git = "https://github.com/computer-whisperer/damascene", rev = "45e091f778f25da95ff800e34b6f20f5b7422ed2" }
+damascene-core = { git = "https://github.com/computer-whisperer/damascene", rev = "20d5e54e2f42aa4c41f27d92dac82a1e76dffd60", default-features = false }
+damascene-markdown = { git = "https://github.com/computer-whisperer/damascene", rev = "20d5e54e2f42aa4c41f27d92dac82a1e76dffd60" }
+damascene-wgpu = { git = "https://github.com/computer-whisperer/damascene", rev = "20d5e54e2f42aa4c41f27d92dac82a1e76dffd60" }
+damascene-web = { git = "https://github.com/computer-whisperer/damascene", rev = "20d5e54e2f42aa4c41f27d92dac82a1e76dffd60", default-features = false }
+damascene-winit-wgpu = { git = "https://github.com/computer-whisperer/damascene", rev = "20d5e54e2f42aa4c41f27d92dac82a1e76dffd60" }
 
 # Shared third-party deps. Per-crate feature picks live at each consumer
 # so the workspace stays neutral about what each crate actually uses;
@@ -88,7 +88,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 uuid = { version = "1.19", features = ["v4"] }
 webpki-roots = "1"
-wgpu = "29"
+wgpu = "30"
 
 # Optimize MSDF-generation crates in dev builds. damascene's
 # `Runner::warm_default_glyphs` pre-rasterizes printable ASCII for

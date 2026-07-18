@@ -501,7 +501,7 @@ fn render_scene_to_image(
     if device.poll(wgpu::PollType::wait_indefinitely()).is_err() {
         return None;
     }
-    let data = slice.get_mapped_range();
+    let data = slice.get_mapped_range().ok()?;
     let mut out = Vec::with_capacity((w * h * 4) as usize);
     for row in 0..h as usize {
         let start = row * bytes_per_row as usize;
