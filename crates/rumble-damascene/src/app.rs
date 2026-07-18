@@ -2629,6 +2629,19 @@ impl<B: UiBackend> RumbleApp<B> {
     fn poll_pending_commands(&mut self, snapshot: &State) {
         use crate::pending::PendingPoll;
 
+        // Whether any modal submit is in flight *before* the polls below
+        // resolve them — a `PermissionDenied` record (no command name on
+        // the wire) belongs to that modal, not the admin watcher at the
+        // bottom of this fn.
+        let modal_pending_at_entry = self.elevate.as_ref().is_some_and(|e| e.pending.is_some())
+            || self.kick_ban.as_ref().is_some_and(|m| m.pending.is_some())
+            || self.room_acl_modal.as_ref().is_some_and(|m| m.pending.is_some())
+            || self
+                .room_tree
+                .move_to_modal
+                .as_ref()
+                .is_some_and(|m| m.pending.is_some());
+
         // Elevate modal ("Elevate").
         let poll = self
             .elevate
@@ -2711,12 +2724,22 @@ impl<B: UiBackend> RumbleApp<B> {
             "RegisterUser",
             "UnregisterUser",
         ];
+        // Permission denials carry no command name — attribute them to
+        // the Admin tab only when it's the surface the user is acting
+        // from (settings open on the Admin tab) and no modal submit was
+        // in flight to claim them first.
+        let admin_tab_active =
+            self.settings_state.open && self.settings_state.tab == Some(settings::SettingsTab::Admin);
         for rec in snapshot
             .command_results
             .iter()
-            .filter(|r| r.seq > self.admin_results_seen)
+            .filter(|r| r.seq > self.admin_results_seen && !r.success)
         {
-            if !rec.success && rec.command.as_deref().is_some_and(|c| ADMIN_COMMANDS.contains(&c)) {
+            let ours = match rec.command.as_deref() {
+                Some(c) => ADMIN_COMMANDS.contains(&c),
+                None => admin_tab_active && !modal_pending_at_entry,
+            };
+            if ours {
                 self.settings_state.admin.last_error = Some(rec.message.clone());
             }
         }
