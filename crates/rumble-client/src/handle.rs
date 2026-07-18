@@ -1492,6 +1492,19 @@ async fn run_connection_task<P: Platform>(
                                 }
                             }
                             AttemptKind::Reconnect { attempt: n } => {
+                                // A definitive auth rejection (banned key,
+                                // changed server password, deregistered
+                                // identity) cannot succeed on retry — stop
+                                // the loop and land in ConnectionLost like a
+                                // manual failure, instead of hammering the
+                                // server every 30s forever.
+                                if e.downcast_ref::<rumble_client_traits::auth::AuthRejected>().is_some() {
+                                    warn!("Abandoning auto-reconnect, server rejected auth: {:#}", e);
+                                    let _ = bus.connection.send(crate::ConnectionEvent::ConnectionLost {
+                                        error: format!("{e:#}"),
+                                    });
+                                    continue;
+                                }
                                 let next = n + 1;
                                 let delay = reconnect_backoff(next);
                                 warn!(attempt = n, next_delay_s = delay.as_secs(), "Reconnect attempt failed: {:#}", e);
@@ -1714,6 +1727,12 @@ async fn run_connection_task<P: Platform>(
                         // arrives with a stale generation it is dropped and
                         // its transport (if any) closed.
                         attempt_gen += 1;
+                        // Same symmetry as Disconnect: a teardown request
+                        // still in flight for the just-lost session (e.g. a
+                        // send_tracked failure whose receiver hasn't been
+                        // reaped yet) must not re-engage the reconnect loop
+                        // the user just cancelled.
+                        intentional_close = true;
                         let _ = bus.connection.send(crate::ConnectionEvent::Disconnected);
                     }
 

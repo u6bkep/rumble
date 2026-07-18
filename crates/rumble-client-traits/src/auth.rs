@@ -9,6 +9,23 @@ use rumble_protocol::proto::{self, envelope::Payload};
 
 use crate::transport::Transport;
 
+/// The server explicitly rejected authentication with an `AuthFailed`
+/// frame — wrong/missing password, banned key, rejected registration, …
+/// Unlike a network failure this is *definitive*: retrying with the same
+/// credentials cannot succeed, so automatic reconnect loops must stop
+/// when they hit it. Carried inside the `anyhow` chain; callers detect it
+/// via `err.downcast_ref::<AuthRejected>()`.
+#[derive(Debug, Clone)]
+pub struct AuthRejected(pub String);
+
+impl std::fmt::Display for AuthRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Authentication failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for AuthRejected {}
+
 /// Send a protobuf envelope via the transport.
 pub async fn send_envelope<T: Transport>(transport: &mut T, env: &proto::Envelope) -> anyhow::Result<()> {
     let data = env.encode_to_vec();
@@ -30,7 +47,7 @@ pub async fn wait_for_server_hello<T: Transport>(transport: &mut T) -> anyhow::R
                             return Ok((nonce, sh.user_id));
                         }
                         Some(Payload::AuthFailed(af)) => {
-                            return Err(anyhow::anyhow!("Authentication failed: {}", af.error));
+                            return Err(anyhow::Error::new(AuthRejected(af.error)));
                         }
                         _ => {}
                     }
@@ -60,7 +77,7 @@ pub async fn wait_for_auth_result<T: Transport>(
                 if let Ok(env) = proto::Envelope::decode(&*frame) {
                     match env.payload {
                         Some(Payload::AuthFailed(af)) => {
-                            return Err(anyhow::anyhow!("Authentication failed: {}", af.error));
+                            return Err(anyhow::Error::new(AuthRejected(af.error)));
                         }
                         Some(Payload::ServerEvent(se)) => {
                             if let Some(proto::server_event::Kind::ServerState(ss)) = se.kind {
