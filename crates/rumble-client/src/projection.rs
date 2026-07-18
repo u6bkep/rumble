@@ -1091,6 +1091,7 @@ mod tests {
             is_elevated: false,
             groups: vec![],
             label: None,
+            public_key: None,
         }
     }
 
@@ -1124,6 +1125,7 @@ mod tests {
             is_elevated: false,
             groups: vec![],
             label: None,
+            public_key: None,
         }
     }
 

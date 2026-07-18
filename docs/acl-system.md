@@ -110,6 +110,7 @@ Two interacting AtomicBools live on `ClientHandle` (`state.rs`): `server_muted` 
 
 - **Auto-mute on SPEAK-denied join** — in `handle_join_room` (`handlers.rs` ~line 1059): after a move, the server evaluates `SPEAK` in the new room. `should_server_mute = speak_denied || manually_muted`. The change is broadcast on **both** transitions (mute and unmute) via `UserStatusChanged`.
 - **Manual mute via `MUTE_DEAFEN`** — `handle_set_server_mute` (`SetServerMute`) requires `MUTE_DEAFEN` in the target's room, sets `manually_server_muted`, then recomputes the effective `server_muted`. When unmuting, it re-evaluates `SPEAK` so a user in a SPEAK-denied room stays muted.
+- **Admin move (`MoveUser`)** — `handle_move_user` moves another user to a room. Semantics mirror Mumble's Move permission: the sender needs `MOVE_USER` in the target's *current* room, plus `MOVE_USER` in the destination **or** the target must themselves hold `ENTER` there. The moved user then gets the same SPEAK-denied auto-mute evaluation as a self-join. Controller-driven participants can't be moved this way (moderate through their controller, as with `SetServerMute`).
 - When a room ACL changes, `handle_set_room_acl` re-evaluates `SPEAK` for all users currently in that room.
 - The voice relay drops packets from server-muted senders (`handlers.rs` ~line 1758, checking `server_muted`).
 
@@ -141,4 +142,4 @@ Admin subcommands run against the sled DB and exit (`handle_subcommand` in `crat
 
 ## Proto wire fields
 
-ACL-related payloads occupy proto fields 80–93 in `crates/rumble-protocol/proto/api.proto`: `KickUser`=80, `BanUser`=81, `SetServerMute`=83, `Elevate`=84, `CreateGroup`=85, `DeleteGroup`=86, `ModifyGroup`=87, `SetUserGroup`=88, `SetRoomAcl`=89 (carries `base_version`, see above), `PermissionDenied`=91, `UserKicked`=92, `ToggleGroupPermission`=93. State updates include `GroupChanged` and `UserGroupChanged`. `proto::User` carries `server_muted` / `is_elevated` for the roster.
+ACL-related payloads occupy proto fields 80–94 in `crates/rumble-protocol/proto/api.proto`: `KickUser`=80, `BanUser`=81, `SetServerMute`=83, `Elevate`=84, `CreateGroup`=85, `DeleteGroup`=86, `ModifyGroup`=87, `SetUserGroup`=88, `SetRoomAcl`=89 (carries `base_version`, see above), `PermissionDenied`=91, `UserKicked`=92, `ToggleGroupPermission`=93, `MoveUser`=94. State updates include `GroupChanged` and `UserGroupChanged`. `proto::User` carries `server_muted` / `is_elevated` for the roster, plus the long-term `public_key` (absent for keyless participants) as the stable cross-session identity.

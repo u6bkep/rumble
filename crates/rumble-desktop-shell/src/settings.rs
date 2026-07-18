@@ -261,6 +261,34 @@ impl From<&PersistentAudioSettings> for AudioSettings {
     }
 }
 
+/// Persisted per-remote-user audio overrides: local volume, local mute,
+/// and the optional private RX pipeline. Keyed (in
+/// [`Settings::user_audio`]) by the user's long-term Ed25519 public key
+/// (base64), the stable identity that survives sessions — session
+/// `user_id`s are transient. Users without a key (controller-owned
+/// participants, e.g. bridged Mumble users) are session-only and never
+/// land here.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserAudioOverride {
+    /// Local playback volume adjustment in dB (`0.0` = unity).
+    pub volume_db: f32,
+    /// Locally muted — we don't hear them.
+    pub local_mute: bool,
+    /// Private RX pipeline for this user; `None` = follow the RX
+    /// defaults from Settings → Processing.
+    pub rx_pipeline: Option<PipelineConfig>,
+}
+
+impl UserAudioOverride {
+    /// True when every field is back at its default. Such an entry is
+    /// *removed* from the map instead of stored, so the settings file
+    /// only ever carries real overrides.
+    pub fn is_default(&self) -> bool {
+        self.volume_db == 0.0 && !self.local_mute && self.rx_pipeline.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChatSettings {
@@ -487,6 +515,11 @@ pub struct Settings {
     pub input_device_id: Option<String>,
     /// Last selected output device ID. `None` = system default.
     pub output_device_id: Option<String>,
+    /// Per-remote-user audio overrides (volume / local mute / RX
+    /// pipeline), keyed by the user's base64 long-term public key.
+    /// Written on change from the GUI; applied when the user's session
+    /// appears. Only non-default entries are stored.
+    pub user_audio: HashMap<String, UserAudioOverride>,
 
     /// Catch-all for fields written by a newer client. Round-tripped
     /// on save so we don't silently delete unknown settings.
@@ -750,6 +783,36 @@ mod tests {
         assert!(!s.sfx.disabled_sounds.contains(&SfxKind::Connect));
         assert!(s.sfx.is_kind_enabled(SfxKind::Connect));
         assert!(!s.sfx.is_kind_enabled(SfxKind::UserJoin));
+    }
+
+    /// Per-user audio overrides round-trip keyed by base64 public key,
+    /// and an all-defaults entry reads back as default (the GUI removes
+    /// such entries instead of storing them).
+    #[test]
+    fn user_audio_overrides_round_trip() {
+        let dir = tempdir_for_test();
+        let path = dir.path().join("settings.json");
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string();
+        {
+            let mut store = SettingsStore::load_from_path(Some(path.clone()));
+            store.modify(|s| {
+                s.user_audio.insert(
+                    key.clone(),
+                    UserAudioOverride {
+                        volume_db: -12.5,
+                        local_mute: true,
+                        rx_pipeline: None,
+                    },
+                );
+            });
+        }
+        let reread = SettingsStore::load_from_path(Some(path));
+        let entry = reread.settings().user_audio.get(&key).expect("entry persisted");
+        assert_eq!(entry.volume_db, -12.5);
+        assert!(entry.local_mute);
+        assert!(entry.rx_pipeline.is_none());
+        assert!(!entry.is_default());
+        assert!(UserAudioOverride::default().is_default());
     }
 
     #[test]

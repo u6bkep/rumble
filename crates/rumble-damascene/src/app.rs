@@ -20,7 +20,7 @@ use damascene_winit_wgpu::WinitWgpuApp;
 
 use rumble_client::{
     AudioSettings, ChatMessage, Command, ConnectionState, PendingCertificate, ProcessorRegistry, SfxKind, State,
-    VoiceMode, build_default_tx_pipeline, merge_with_default_tx_pipeline, register_builtin_processors,
+    UserRxConfig, VoiceMode, build_default_tx_pipeline, merge_with_default_tx_pipeline, register_builtin_processors,
 };
 use rumble_desktop_shell::{
     AcceptedCertificate, RecentServer, SettingsStore,
@@ -177,6 +177,15 @@ pub struct RumbleApp<B: UiBackend = crate::backend::NativeUiBackend> {
     /// same offers; without this guard each replay would kick off
     /// another download. Cleared on disconnect.
     auto_handled_offers: HashSet<String>,
+
+    /// Session `user_id`s whose persisted per-user audio overrides
+    /// (volume / local mute / RX pipeline, keyed by stable public key
+    /// in the settings store) have already been applied this session.
+    /// Users are applied once when their session first appears in
+    /// `State`; cleared on disconnect so the next session re-resolves
+    /// key → user_id. Keyless users (bridge participants) are marked
+    /// applied without any effect — they're session-only by design.
+    applied_user_audio: HashSet<u64>,
 
     /// Event-driven owner of every transfer-keyed media map (image
     /// cache, GIF playback, GPU mirrors, video thumbs, lightbox
@@ -387,6 +396,7 @@ impl<B: UiBackend> RumbleApp<B> {
             sfx: crate::sfx::SfxEngine::default(),
             pending_file_dialog: None,
             auto_handled_offers: HashSet::new(),
+            applied_user_audio: HashSet::new(),
             media_cache: Arc::new(Mutex::new(crate::media_cache::MediaCache::new(
                 runtime_handle_for_media_cache,
                 initial_gif_autoplay,
@@ -458,6 +468,19 @@ struct ChatSeen {
 /// O(new) per frame regardless of log size. An epoch bump (connect
 /// clear, history-merge re-sort) falls back to one O(log) id-set diff,
 /// which detects merged-in messages at any position.
+/// The stable settings key for a user in the current session: their
+/// long-term Ed25519 public key, base64 (standard). `None` for unknown
+/// user ids and for keyless controller-owned participants.
+fn user_pubkey_b64(state: &State, user_id: u64) -> Option<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    state
+        .users
+        .iter()
+        .find(|u| u.user_id == user_id)?
+        .public_key
+        .map(|k| STANDARD.encode(k))
+}
+
 fn diff_new_chat_messages<'a>(
     messages: &'a [ChatMessage],
     epoch: u64,
@@ -566,6 +589,9 @@ impl<B: UiBackend> App for RumbleApp<B> {
             diff_new_chat_messages(&snapshot.chat_messages, snapshot.chat_epoch, &mut self.chat_seen);
         self.pump_auto_download(&snapshot, &new_messages);
         self.pump_sfx(&snapshot, &new_messages, seeded_now);
+        // Apply persisted per-user volume / local-mute / RX overrides to
+        // any session that appeared this frame (key → user_id resolution).
+        self.pump_user_audio_overrides(&snapshot);
         // Drain backend events FIRST so any TransferStageChanged
         // lands on the media cache before its drain_pending +
         // playback advance run for this frame. The order is what
@@ -1102,12 +1128,16 @@ impl<B: UiBackend> App for RumbleApp<B> {
                 }
                 UserAudioOutcome::Dispatch(cmds) => {
                     for cmd in cmds {
+                        // Persist against the user's stable key so the
+                        // adjustment survives the session (#5 high-value).
+                        self.persist_user_audio_command(&app_state, &cmd);
                         self.backend.send(cmd);
                     }
                     return;
                 }
                 UserAudioOutcome::Submit(cmds) => {
                     for cmd in cmds {
+                        self.persist_user_audio_command(&app_state, &cmd);
                         self.backend.send(cmd);
                     }
                     self.user_audio = None;
@@ -1471,6 +1501,9 @@ impl<B: UiBackend> App for RumbleApp<B> {
                     if has_join && !auto_sync && matches!(cmd, Command::RequestChatHistory) {
                         continue;
                     }
+                    // Local mute toggles from the user context menu persist
+                    // against the user's stable key (#5 high-value).
+                    self.persist_user_audio_command(&room_tree_state, &cmd);
                     self.backend.send(cmd);
                 }
             }
@@ -2466,6 +2499,104 @@ impl<B: UiBackend> RumbleApp<B> {
         if !snapshot.connection.is_connected() && !self.auto_handled_offers.is_empty() {
             self.auto_handled_offers.clear();
         }
+    }
+
+    /// Apply persisted per-user audio overrides (volume / local mute /
+    /// RX pipeline) to sessions that just appeared in `State`. Entries
+    /// are keyed by the user's stable public key; this resolves key →
+    /// this session's `user_id` and fires the same commands the
+    /// per-user audio panel / context menu would. Each session is
+    /// applied exactly once (`applied_user_audio`); the set clears on
+    /// disconnect so a reconnect re-applies. Keyless users (bridge
+    /// participants) have nothing persisted — session-only, as before.
+    fn pump_user_audio_overrides(&mut self, snapshot: &State) {
+        if !snapshot.connection.is_connected() {
+            if !self.applied_user_audio.is_empty() {
+                self.applied_user_audio.clear();
+            }
+            return;
+        }
+        if self.settings.settings().user_audio.is_empty() {
+            return;
+        }
+        for user in &snapshot.users {
+            if snapshot.my_user_id == Some(user.user_id) || !self.applied_user_audio.insert(user.user_id) {
+                continue;
+            }
+            let Some(key_b64) = user_pubkey_b64(snapshot, user.user_id) else {
+                continue;
+            };
+            let Some(entry) = self.settings.settings().user_audio.get(&key_b64).cloned() else {
+                continue;
+            };
+            if entry.local_mute {
+                self.backend.send(Command::MuteUser { user_id: user.user_id });
+            }
+            if entry.volume_db != 0.0 || entry.rx_pipeline.is_some() {
+                self.backend.send(Command::UpdateUserRxConfig {
+                    user_id: user.user_id,
+                    config: UserRxConfig {
+                        volume_db: entry.volume_db,
+                        pipeline_override: entry.rx_pipeline,
+                    },
+                });
+            }
+        }
+    }
+
+    /// Persist the per-user audio effect of `cmd` against the target
+    /// user's stable identity (base64 public key) so it survives the
+    /// session. No-op for other commands, for keyless users (bridge
+    /// participants stay session-only), and — per the minimal-config-
+    /// writes rule — when the stored entry wouldn't change. Entries
+    /// that return to all-defaults are removed rather than stored.
+    fn persist_user_audio_command(&mut self, app_state: &State, cmd: &Command) {
+        let user_id = match cmd {
+            Command::MuteUser { user_id }
+            | Command::UnmuteUser { user_id }
+            | Command::SetUserVolume { user_id, .. }
+            | Command::UpdateUserRxConfig { user_id, .. }
+            | Command::ClearUserRxOverride { user_id } => *user_id,
+            _ => return,
+        };
+        let Some(key_b64) = user_pubkey_b64(app_state, user_id) else {
+            return;
+        };
+        let mut entry = self
+            .settings
+            .settings()
+            .user_audio
+            .get(&key_b64)
+            .cloned()
+            .unwrap_or_default();
+        match cmd {
+            Command::MuteUser { .. } => entry.local_mute = true,
+            Command::UnmuteUser { .. } => entry.local_mute = false,
+            Command::SetUserVolume { volume_db, .. } => entry.volume_db = *volume_db,
+            Command::UpdateUserRxConfig { config, .. } => {
+                entry.volume_db = config.volume_db;
+                entry.rx_pipeline = config.pipeline_override.clone();
+            }
+            Command::ClearUserRxOverride { .. } => {
+                entry.volume_db = 0.0;
+                entry.rx_pipeline = None;
+            }
+            _ => unreachable!("filtered above"),
+        }
+        let unchanged = match self.settings.settings().user_audio.get(&key_b64) {
+            Some(old) => *old == entry,
+            None => entry.is_default(),
+        };
+        if unchanged {
+            return;
+        }
+        self.settings.modify(|s| {
+            if entry.is_default() {
+                s.user_audio.remove(&key_b64);
+            } else {
+                s.user_audio.insert(key_b64.clone(), entry);
+            }
+        });
     }
 
     fn play_sfx(&self, kind: SfxKind) {

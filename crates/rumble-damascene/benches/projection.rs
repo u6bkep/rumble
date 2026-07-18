@@ -118,6 +118,7 @@ fn make_user(id: u64, name: &str, room: u128) -> User {
         is_elevated: false,
         groups: Vec::new(),
         label: None,
+        public_key: None,
     }
 }
 

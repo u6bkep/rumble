@@ -14,5 +14,5 @@ pub use identity::{
 };
 pub use settings::{
     AcceptedCertificate, AutoDownloadRule, ChatSettings, FileTransferSettings, PersistentAudioSettings,
-    PersistentVoiceMode, RecentServer, Settings, SettingsStore, SfxSettings, TimestampFormat,
+    PersistentVoiceMode, RecentServer, Settings, SettingsStore, SfxSettings, TimestampFormat, UserAudioOverride,
 };
