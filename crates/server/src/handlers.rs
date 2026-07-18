@@ -2358,11 +2358,15 @@ async fn handle_move_user(
     };
 
     // Check 1: MOVE_USER in the target's current room.
+    //
+    // Denials go out as a named CommandResult (not the bare
+    // PermissionDenied) so the client can attribute the failure to the
+    // move exactly — PermissionDenied carries no command name and the
+    // GUI's pending-modal watcher would have to guess.
     if let Err(denied) =
         acl::check_permission(&state, &sender, current_room, Permissions::MOVE_USER, &persistence).await
     {
-        send_permission_denied(&sender, denied).await?;
-        return Ok(());
+        return send_command_result(&sender, "MoveUser", false, &denied.message).await;
     }
 
     // Check 2: MOVE_USER in the destination, or the target holds ENTER there.
@@ -2370,16 +2374,13 @@ async fn handle_move_user(
     let sender_dest_perms = acl::evaluate_user_permissions(&state, &sender, dest, &persistence).await;
     let target_dest_perms = acl::evaluate_user_permissions(&state, &target_client, dest, &persistence).await;
     if !sender_dest_perms.contains(Permissions::MOVE_USER) && !target_dest_perms.contains(Permissions::ENTER) {
-        send_permission_denied(
+        return send_command_result(
             &sender,
-            proto::PermissionDenied {
-                required_permission: Permissions::MOVE_USER.bits(),
-                room_id: dest.as_bytes().to_vec(),
-                message: "You need Move in the destination room (or the user must be allowed to enter it)".to_string(),
-            },
+            "MoveUser",
+            false,
+            "You need Move in the destination room (or the user must be allowed to enter it)",
         )
-        .await?;
-        return Ok(());
+        .await;
     }
 
     state.set_user_room(target_user_id, dest).await;

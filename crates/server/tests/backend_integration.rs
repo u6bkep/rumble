@@ -823,37 +823,6 @@ impl TestClient {
         Ok(())
     }
 
-    /// Wait for a PermissionDenied message, processing state updates meanwhile.
-    async fn wait_for_permission_denied(&mut self, timeout: Duration) -> Result<Option<proto::PermissionDenied>> {
-        let deadline = std::time::Instant::now() + timeout;
-
-        while std::time::Instant::now() < deadline {
-            let mut chunk = [0u8; 4096];
-            match tokio::time::timeout(Duration::from_millis(50), self.recv.read(&mut chunk)).await {
-                Ok(Ok(Some(n))) => {
-                    self.buf.extend_from_slice(&chunk[..n]);
-                    while let Some(frame) = try_decode_frame(&mut self.buf) {
-                        if let Ok(env) = Envelope::decode(&*frame) {
-                            match env.payload {
-                                Some(Payload::PermissionDenied(pd)) => {
-                                    return Ok(Some(pd));
-                                }
-                                other => self.handle_envelope(Envelope {
-                                    state_hash: Vec::new(),
-                                    payload: other,
-                                }),
-                            }
-                        }
-                    }
-                }
-                Ok(Ok(None)) => break,
-                Ok(Err(_)) => break,
-                Err(_) => {} // timeout, continue
-            }
-        }
-        Ok(None)
-    }
-
     /// Send a RegisterUser message for a target user.
     async fn register_user(&mut self, target_user_id: u64) -> Result<()> {
         let env = Envelope {
@@ -2365,8 +2334,9 @@ async fn test_move_user_authorized_moves_target_and_syncs() {
     bob.close();
 }
 
-/// A default-group user lacks MOVE_USER: the move is rejected with
-/// PermissionDenied and the target stays where they were.
+/// A default-group user lacks MOVE_USER: the move is rejected with a
+/// named CommandResult (so the GUI can attribute it to the move exactly)
+/// and the target stays where they were.
 #[tokio::test]
 async fn test_move_user_unauthorized_rejected() {
     let port = next_test_port();
@@ -2391,16 +2361,12 @@ async fn test_move_user_unauthorized_rejected() {
 
     alice.move_user(bob.user_id(), room_uuid).await.unwrap();
     let denied = alice
-        .wait_for_permission_denied(Duration::from_secs(2))
+        .wait_for_command_result(Duration::from_secs(2))
         .await
         .unwrap()
-        .expect("unauthorized MoveUser must produce PermissionDenied");
-    assert_eq!(
-        denied.required_permission & 0x040,
-        0x040,
-        "denial must name the MOVE_USER bit, got {:#x}",
-        denied.required_permission
-    );
+        .expect("unauthorized MoveUser must produce a CommandResult");
+    assert_eq!(denied.command, "MoveUser", "denial must be attributed to MoveUser");
+    assert!(!denied.success, "unauthorized move must fail");
 
     // Bob never moved.
     bob.process_messages(Duration::from_millis(500)).await.unwrap();

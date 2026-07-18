@@ -634,6 +634,16 @@ impl<B: UiBackend> App for RumbleApp<B> {
             self.server_picker.pending_remove = None;
             // A fresh session means a future kick is news again.
             self.kicked_dismissed = false;
+            // A connect landing under an already-open Admin tab (e.g. an
+            // auto-reconnect) starts with an empty registered-users roster
+            // — the pull normally fires on tab-switch. Re-request it for
+            // the new session.
+            if self.settings_state.open
+                && self.settings_state.tab == Some(settings::SettingsTab::Admin)
+                && crate::admin::can_manage_acl(&snapshot)
+            {
+                self.backend.send(rumble_client::Command::RequestRegisteredUsers);
+            }
         }
         self.prev_was_connected = now_connected;
 

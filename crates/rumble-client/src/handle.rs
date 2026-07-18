@@ -357,6 +357,8 @@ impl<P: Platform> BackendHandle<P> {
         });
 
         // Clone handles for the connection task
+        let self_status = std::sync::Arc::new(std::sync::Mutex::new(SelfStatusInterlock::default()));
+        let self_status_for_task = self_status.clone();
         let state_for_task = state.clone();
         let config_for_task = connect_config.clone();
         let audio_task_for_connection = audio_task.clone();
@@ -424,6 +426,7 @@ impl<P: Platform> BackendHandle<P> {
                     file_transfer_for_task,
                     event_sink_for_task,
                     bus_for_task,
+                    self_status_for_task,
                 )
                 .await;
             });
@@ -447,7 +450,7 @@ impl<P: Platform> BackendHandle<P> {
             runtime_handle,
             _connect_config: connect_config,
             sfx_library: std::sync::Arc::new(crate::sfx::SfxLibrary::new()),
-            self_status: std::sync::Arc::new(std::sync::Mutex::new(SelfStatusInterlock::default())),
+            self_status,
             meter,
             stats,
             outputs,
@@ -944,11 +947,6 @@ async fn send_disconnect_envelope<T: rumble_client_traits::transport::Transport>
     }
 }
 
-/// How long to wait for the connect/auth handshake before giving up.
-/// A hung handshake (TCP/QUIC connect that never completes, or a server
-/// that accepts the connection but never answers ServerHello/auth) would
-/// otherwise leave the UI stuck on "Connecting…" until the QUIC idle
-/// timeout. On timeout we fall back to Disconnected so the user can retry.
 /// Most-recent-messages window for a peer-to-peer chat-history share.
 /// The session log itself is unbounded; the share is capped because it
 /// serializes into a single chat-message envelope subject to the
@@ -956,6 +954,11 @@ async fn send_disconnect_envelope<T: rumble_client_traits::transport::Transport>
 /// 100-message log cap while staying far below the frame ceiling.
 const SHARE_HISTORY_MAX_MESSAGES: usize = 500;
 
+/// How long to wait for the connect/auth handshake before giving up.
+/// A hung handshake (TCP/QUIC connect that never completes, or a server
+/// that accepts the connection but never answers ServerHello/auth) would
+/// otherwise leave the UI stuck on "Connecting…" until the QUIC idle
+/// timeout. On timeout we fall back to Disconnected so the user can retry.
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long the receiver task waits on a single reliable-stream `recv`
@@ -1363,6 +1366,11 @@ async fn run_connection_task<P: Platform>(
     file_transfer_slot: Arc<RwLock<Option<Arc<dyn FileTransferPlugin>>>>,
     events: EventSink,
     bus: crate::projection::EventBus,
+    // Shared mute/deafen interlock (see [`SelfStatusInterlock`]). Read at
+    // session install to re-assert the pair on the fresh session — the
+    // server initializes every session unmuted/undeafened, while the
+    // interlock and audio task preserve the user's state across reconnects.
+    self_status: std::sync::Arc<std::sync::Mutex<SelfStatusInterlock>>,
 ) {
     // Connection state
     let mut transport: Option<P::Transport> = None;
@@ -1553,6 +1561,23 @@ async fn run_connection_task<P: Platform>(
                         _session_identity = Some(session_info);
                         intentional_close = false;
                         reconnect = None;
+                        // Re-assert the interlock's mute/deafen pair on the
+                        // fresh session (the server starts every session
+                        // unmuted; local state survives reconnects). Routed
+                        // through SyncSelfStatus so it can't race a user
+                        // toggle already queued behind this arm.
+                        {
+                            let (m, d) = match self_status.lock() {
+                                Ok(g) => (g.muted, g.deafened),
+                                Err(p) => {
+                                    let g = p.into_inner();
+                                    (g.muted, g.deafened)
+                                }
+                            };
+                            if m || d {
+                                let _ = command_tx.send(Command::SyncSelfStatus { muted: m, deafened: d });
+                            }
+                        }
                         if matches!(attempt.kind, AttemptKind::Reconnect { .. }) {
                             info!(addr = %attempt.params.addr, "Automatic reconnect succeeded");
                             let _ = bus.chat.send(crate::ChatEvent::SystemNotice {
