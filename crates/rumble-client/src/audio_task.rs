@@ -67,6 +67,14 @@ const MAX_PLAYBACK_BUFFER_SAMPLES: usize = 9600;
 /// limit are dropped from the front (oldest first) so recent effects play.
 const MAX_SFX_QUEUE_SAMPLES: usize = 96_000;
 
+/// Consecutive failed re-open attempts (one per ~1 s health tick) after which
+/// device recovery falls back to the system default device instead of
+/// retrying the vanished preferred device forever. The preferred device is
+/// re-attempted on the next connect, an explicit device selection, or the
+/// fault banner's Retry action — not in the background, so a flaky device
+/// can't flap capture open/closed every second.
+const DEVICE_FALLBACK_ATTEMPTS: u32 = 5;
+
 /// Audio-task command channel.
 pub enum AudioCommand {
     /// A QUIC connection was established - start datagram handling.
@@ -100,6 +108,25 @@ pub enum AudioCommand {
     UnmuteUser { user_id: u64 },
     /// Refresh audio devices.
     RefreshDevices,
+    /// Start (or retarget) the connection-independent microphone preview.
+    /// Opens a dedicated capture stream on `device_id` (`None` = system
+    /// default) that feeds the live input meter only — nothing is encoded
+    /// or transmitted. While a preview is live it owns the meter snapshot;
+    /// the connection capture's meter writes are suppressed.
+    StartMicPreview { device_id: Option<String> },
+    /// Stop the microphone preview and reset the meter to "no signal".
+    StopMicPreview,
+    /// Play a pre-synthesized test sound through `device_id` (`None` =
+    /// system default). Routed through the live playback ring when the
+    /// device matches the currently-open output; otherwise a short-lived
+    /// dedicated output stream is opened for it.
+    PlayOutputTest {
+        device_id: Option<String>,
+        samples: Vec<f32>,
+    },
+    /// Re-attempt opening the preferred device for `kind` now (fault-banner
+    /// "Retry"). Cancels any default-device fallback first.
+    RetryDevice { kind: DeviceKind },
     /// Update audio pipeline settings.
     UpdateSettings { settings: AudioSettings },
     /// Reset audio statistics.
@@ -156,6 +183,16 @@ impl std::fmt::Debug for AudioCommand {
             AudioCommand::MuteUser { user_id } => f.debug_struct("MuteUser").field("user_id", user_id).finish(),
             AudioCommand::UnmuteUser { user_id } => f.debug_struct("UnmuteUser").field("user_id", user_id).finish(),
             AudioCommand::RefreshDevices => write!(f, "RefreshDevices"),
+            AudioCommand::StartMicPreview { device_id } => {
+                f.debug_struct("StartMicPreview").field("device_id", device_id).finish()
+            }
+            AudioCommand::StopMicPreview => write!(f, "StopMicPreview"),
+            AudioCommand::PlayOutputTest { device_id, samples } => f
+                .debug_struct("PlayOutputTest")
+                .field("device_id", device_id)
+                .field("samples", &samples.len())
+                .finish(),
+            AudioCommand::RetryDevice { kind } => f.debug_struct("RetryDevice").field("kind", kind).finish(),
             AudioCommand::UpdateSettings { .. } => write!(f, "UpdateSettings {{ .. }}"),
             AudioCommand::ResetStats => write!(f, "ResetStats"),
             AudioCommand::UpdateTxPipeline { .. } => write!(f, "UpdateTxPipeline {{ .. }}"),
@@ -797,6 +834,12 @@ async fn run_audio_task<P: Platform>(
     let repaint = config.repaint;
     let bus = config.bus;
     let meter_writer = config.meter_writer;
+    // Task-side meter writer used to reset the snapshot to "no signal" when
+    // capture deactivates or the preview stops — otherwise the UI meter
+    // freezes at the last measured level. Briefly coexists with the
+    // callback-held writer clone; the snapshot transport is memory-safe
+    // under that overlap (it only defeats buffer reclaim for a store).
+    let mut meter_task_writer = meter_writer.clone();
     let mut stats_writer = config.stats_writer;
     let output_writer = config.output_writer;
     let audio_dumper = config.audio_dumper.unwrap_or_else(AudioDumper::disabled);
@@ -956,7 +999,34 @@ async fn run_audio_task<P: Platform>(
     // would never fire again). Cleared on successful re-open or deliberate
     // teardown so recovery doesn't fight an intentional device change.
     let mut input_recovering = false;
-    let mut output_recovering = false;
+    // Left uninitialized: the startup `open_playback!` below assigns it (the
+    // macro owns the flag on every open attempt) before any read.
+    let mut output_recovering;
+
+    // Consecutive failed re-open attempts per side. Once a side reaches
+    // DEVICE_FALLBACK_ATTEMPTS with a specific (non-default) device selected,
+    // recovery opens the system default instead. While a fallback is active
+    // the fault stays surfaced (non-recovering, with a Retry affordance); the
+    // preferred device is only re-attempted on reconnect / device change /
+    // RetryDevice. Only the input side needs an explicit flag — its
+    // same-device fast path must not mistake the fallback stream for the
+    // preferred selection; the output path re-opens unconditionally.
+    let mut input_retry_attempts: u32 = 0;
+    let mut output_retry_attempts: u32 = 0;
+    let mut input_fallback_active = false;
+
+    // Connection-independent microphone preview (Settings → Devices).
+    // `preview_requested` remembers the wanted device across open failures so
+    // the health tick can keep retrying; `preview_owns_meter` tells the
+    // connection capture callback to leave the meter snapshot to the preview
+    // while one is live (two concurrent writers would fight over the value).
+    let mut preview_requested: Option<Option<String>> = None;
+    let mut preview_input: Option<CapStream<P>> = None;
+    let preview_owns_meter = Arc::new(AtomicBool::new(false));
+
+    // Short-lived dedicated output stream for the Devices-tab test chime,
+    // plus the instant after which it is torn down (chime fully played).
+    let mut test_tone: Option<(PlayStream<P>, Instant)> = None;
 
     // Edge-tracking baseline for the VAD-gated "transmitting" UI light, shared
     // with the capture callback (which owns the per-frame on/off edges). The
@@ -1018,21 +1088,29 @@ async fn run_audio_task<P: Platform>(
     // uninitialized here; `open_playback!` below assigns both before first use.
     let mut playback_stream: Option<PlayStream<P>>;
     let mut playback_producer: Option<Producer<f32>>;
+    // The no-arg form opens the user-selected output; `@dev` overrides the
+    // device (used by the default-device fallback). Success clears the
+    // recovery flag + attempt counter; failure arms recovery so the health
+    // tick keeps retrying — every open path wants exactly that pairing.
     macro_rules! open_playback {
-        () => {{
+        () => { open_playback!(@dev &selected_output) };
+        (@dev $dev:expr) => {{
             match start_audio_output::<P>(
                 &audio_backend,
-                &selected_output,
+                $dev,
                 playback_underruns.clone(),
                 playback_producer_active.clone(),
             ) {
                 Some((stream, producer)) => {
                     playback_stream = Some(stream);
                     playback_producer = Some(producer);
+                    output_recovering = false;
+                    output_retry_attempts = 0;
                 }
                 None => {
                     playback_stream = None;
                     playback_producer = None;
+                    output_recovering = true;
                 }
             }
         }};
@@ -1074,6 +1152,12 @@ async fn run_audio_task<P: Platform>(
                 // next activation.
                 was_transmitting.store(false, Ordering::Relaxed);
                 let _ = bus.voice.send(VoiceEvent::TransmittingChanged { active: false });
+                // Drop the meter to "no signal" rather than freezing at the
+                // last measured level — unless the mic preview owns the
+                // meter right now (it keeps publishing its own values).
+                if !preview_owns_meter.load(Ordering::Relaxed) {
+                    meter_task_writer.store(crate::meter::MeterSnapshot::default());
+                }
                 info!("Capture deactivated (samples will be discarded)");
             }
         }};
@@ -1176,6 +1260,11 @@ async fn run_audio_task<P: Platform>(
                             open_playback!();
                         }
 
+                        // A fresh connection always starts against the
+                        // preferred device with a clean recovery slate.
+                        input_retry_attempts = 0;
+                        input_fallback_active = false;
+
                         // Create connection-scoped audio input stream. It
                         // stays alive for the whole connection regardless of
                         // mute/server-mute/PTT — those gate via the
@@ -1198,9 +1287,15 @@ async fn run_audio_task<P: Platform>(
                                 &capture_frame_index,
                                 &was_transmitting,
                                 &vad_gate_bypass,
+                                &preview_owns_meter,
                             )
                         {
                             capture_is_active = false;
+                            // Enter the recovery loop: without this flag the
+                            // health tick could never fire (stream is None),
+                            // so a mic that failed to open at connect was
+                            // never retried for the whole session.
+                            input_recovering = true;
                             let _ = bus.voice.send(VoiceEvent::DeviceUnavailable {
                                 kind: DeviceKind::Input,
                                 message: e.to_string(),
@@ -1223,8 +1318,12 @@ async fn run_audio_task<P: Platform>(
                         stop_transmission::<P>(&mut audio_input, &mut tx_pipeline_handle);
                         // Capture is connection-scoped; ConnectionEstablished
                         // will re-open on reconnect. Stop the recovery loop
-                        // so the health tick doesn't spin while disconnected.
+                        // so the health tick doesn't spin while disconnected,
+                        // and clear the fallback bookkeeping so the next
+                        // connection starts against the preferred device.
                         input_recovering = false;
+                        input_retry_attempts = 0;
+                        input_fallback_active = false;
 
                         // Destroy connection-scoped encoder
                         if let Ok(mut guard) = encoder.lock() {
@@ -1260,7 +1359,11 @@ async fn run_audio_task<P: Platform>(
                         // retries the open. Still emit SelectedDeviceChanged
                         // so the projection can clear any device-fault state
                         // it may be holding.
-                        if device_id == selected_input && audio_input.is_some() {
+                        // (The `!input_fallback_active` leg matters: with the
+                        // fallback stream open, "re-select the same device"
+                        // must fall through and genuinely retry the preferred
+                        // device, not confirm the fallback as the selection.)
+                        if device_id == selected_input && audio_input.is_some() && !input_fallback_active {
                             let _ = bus.voice.send(VoiceEvent::SelectedDeviceChanged {
                                 kind: DeviceKind::Input,
                                 id: device_id,
@@ -1271,9 +1374,12 @@ async fn run_audio_task<P: Platform>(
                         } else {
                         selected_input = device_id.clone();
                         // A deliberate device switch cancels any in-progress
-                        // recovery loop; the new start_transmission below is
-                        // the authoritative open attempt.
+                        // recovery loop and fallback; the new
+                        // start_transmission below is the authoritative open
+                        // attempt.
                         input_recovering = false;
+                        input_retry_attempts = 0;
+                        input_fallback_active = false;
 
                         // Tear down the current stream so we always re-open
                         // against the new device. Deactivate first so a
@@ -1308,6 +1414,7 @@ async fn run_audio_task<P: Platform>(
                                 &capture_frame_index,
                                 &was_transmitting,
                                 &vad_gate_bypass,
+                                &preview_owns_meter,
                             ) {
                                 Ok(()) => {
                                     let _ = bus.voice.send(VoiceEvent::SelectedDeviceChanged {
@@ -1317,6 +1424,11 @@ async fn run_audio_task<P: Platform>(
                                 }
                                 Err(e) => {
                                     capture_is_active = false;
+                                    // Arm the recovery loop so the health tick
+                                    // retries (and eventually falls back to
+                                    // the default device) instead of leaving
+                                    // capture dead until the next reconnect.
+                                    input_recovering = true;
                                     let _ = bus.voice.send(VoiceEvent::DeviceUnavailable {
                                         kind: DeviceKind::Input,
                                         message: e.to_string(),
@@ -1339,9 +1451,10 @@ async fn run_audio_task<P: Platform>(
                     AudioCommand::SetOutputDevice { device_id } => {
                         selected_output = device_id.clone();
                         // A deliberate device switch cancels any in-progress
-                        // recovery loop; open_playback! below is the
-                        // authoritative attempt on the new device.
+                        // recovery loop and fallback; open_playback! below is
+                        // the authoritative attempt on the new device.
                         output_recovering = false;
+                        output_retry_attempts = 0;
 
                         // Restart output (always, even when disconnected — SFX need it)
                         playback_stream = None;
@@ -1392,51 +1505,64 @@ async fn run_audio_task<P: Platform>(
                         sync_transmission!();
                     }
 
+                    // Primitive per-flag command: the mute/deafen interlock
+                    // (deafen implies mute, unmute implies undeafen, undeafen
+                    // restores pre-deafen mute) lives in ONE place — the
+                    // command router's `SelfStatusInterlock` in `handle.rs` —
+                    // which drives this task with explicit flag values. No-op
+                    // (and no event) when the flag is unchanged, so compound
+                    // transitions broadcast exactly the edges that happened.
                     AudioCommand::SetMuted { muted } => {
-                        self_muted = muted;
-                        let _ = bus.voice.send(VoiceEvent::SelfMutedChanged { muted });
+                        if self_muted != muted {
+                            self_muted = muted;
+                            let _ = bus.voice.send(VoiceEvent::SelfMutedChanged { muted });
 
-                        // Stream stays connection-scoped; sync_transmission!
-                        // gates the capture callback via set_active(false) and
-                        // emits EOS, so muting is instant and unmute doesn't
-                        // pay an ALSA device-init round-trip.
-                        sync_transmission!();
+                            // Stream stays connection-scoped; sync_transmission!
+                            // gates the capture callback via set_active(false) and
+                            // emits EOS, so muting is instant and unmute doesn't
+                            // pay an ALSA device-init round-trip.
+                            sync_transmission!();
+                        }
                     }
 
+                    // Primitive like SetMuted — see the interlock note above.
                     AudioCommand::SetDeafened { deafened } => {
-                        self_deafened = deafened;
-                        // Deafen implies mute
-                        if deafened && !self_muted {
-                            self_muted = true;
-                        }
-                        let _ = bus.voice.send(VoiceEvent::SelfDeafenedChanged { deafened });
-                        let _ = bus.voice.send(VoiceEvent::SelfMutedChanged { muted: self_muted });
+                        if self_deafened != deafened {
+                            self_deafened = deafened;
+                            let _ = bus.voice.send(VoiceEvent::SelfDeafenedChanged { deafened });
 
-                        // Handle audio output based on deafen state
-                        if deafened {
-                            playback_stream = None;
-                            playback_producer = None;
-                            // Deliberate teardown: stop the recovery loop so
-                            // the health tick doesn't try to re-open an output
-                            // the user intentionally silenced.
-                            output_recovering = false;
-                            // SFX queued while deafened are ephemeral — discard
-                            // them so they don't play back as a burst on undeafen.
-                            sfx_queue.clear();
-                            // Snapshot talkers and emit stop transitions before
-                            // we wipe local decoder state.
-                            let snapshot = read_state(&state).audio.talking_users.clone();
-                            user_audio.clear();
-                            for uid in snapshot {
-                                let _ = bus.voice.send(VoiceEvent::UserStoppedTalking { user_id: uid });
+                            // Handle audio output based on deafen state
+                            if deafened {
+                                playback_stream = None;
+                                playback_producer = None;
+                                // Deliberate teardown: stop the recovery loop so
+                                // the health tick doesn't try to re-open an output
+                                // the user intentionally silenced.
+                                output_recovering = false;
+                                output_retry_attempts = 0;
+                                // SFX queued while deafened are ephemeral — discard
+                                // them so they don't play back as a burst on undeafen.
+                                sfx_queue.clear();
+                                // Snapshot talkers and emit stop transitions before
+                                // we wipe local decoder state.
+                                let snapshot = read_state(&state).audio.talking_users.clone();
+                                user_audio.clear();
+                                for uid in snapshot {
+                                    let _ = bus.voice.send(VoiceEvent::UserStoppedTalking { user_id: uid });
+                                }
+                            } else if playback_stream.is_none() {
+                                // Re-open playback even while disconnected —
+                                // it also carries SFX, which startup opens
+                                // unconditionally. Failure arms recovery via
+                                // the macro; the health tick takes it from
+                                // there.
+                                open_playback!();
                             }
-                        } else if connection.is_some() && playback_stream.is_none() {
-                            open_playback!();
-                        }
 
-                        // Mute is gated via set_active(false); leave the input
-                        // stream alive across deafen toggles.
-                        sync_transmission!();
+                            // Mute is gated via set_active(false); leave the input
+                            // stream alive across deafen toggles.
+                            sync_transmission!();
+                        }
                     }
 
                     AudioCommand::SetServerMuted { muted } => {
@@ -1470,6 +1596,172 @@ async fn run_audio_task<P: Platform>(
                             output: output_devices,
                         });
                     }
+
+                    AudioCommand::StartMicPreview { device_id } => {
+                        if preview_requested.as_ref() == Some(&device_id) && preview_input.is_some() {
+                            // Already previewing this device — nothing to do.
+                        } else {
+                            // Retargeting: drop the old stream before opening
+                            // the new device so we never hold two previews.
+                            preview_input = None;
+                            preview_owns_meter.store(false, Ordering::Relaxed);
+                            preview_requested = Some(device_id.clone());
+                            match open_mic_preview::<P>(&audio_backend, &device_id, &meter_writer) {
+                                Ok(stream) => {
+                                    preview_input = Some(stream);
+                                    preview_owns_meter.store(true, Ordering::Relaxed);
+                                    info!(
+                                        "audio: mic preview started on {:?}",
+                                        device_id.as_deref().unwrap_or("default")
+                                    );
+                                }
+                                Err(e) => {
+                                    // Meter reads "no signal" — which IS the
+                                    // answer to "is this mic working?". The
+                                    // health tick keeps retrying quietly while
+                                    // the preview stays requested.
+                                    meter_task_writer.store(crate::meter::MeterSnapshot::default());
+                                    warn!(
+                                        "audio: mic preview open failed on {:?}: {e}",
+                                        device_id.as_deref().unwrap_or("default")
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    AudioCommand::StopMicPreview => {
+                        if preview_requested.take().is_some() {
+                            preview_input = None;
+                            preview_owns_meter.store(false, Ordering::Relaxed);
+                            // Drop to "no signal"; if the connection capture is
+                            // live it overwrites this within one frame.
+                            meter_task_writer.store(crate::meter::MeterSnapshot::default());
+                            info!("audio: mic preview stopped");
+                        }
+                    }
+
+                    AudioCommand::PlayOutputTest { device_id, samples } => {
+                        if device_id == selected_output && playback_producer.is_some() {
+                            // Testing the device that's already live: ride the
+                            // normal SFX mix path rather than opening a second
+                            // stream on the same device.
+                            sfx_queue.extend(samples.iter());
+                            let excess = sfx_queue.len().saturating_sub(MAX_SFX_QUEUE_SAMPLES);
+                            if excess > 0 {
+                                sfx_queue.drain(..excess);
+                            }
+                        } else {
+                            // Different (pending) device, or playback is down
+                            // (e.g. deafened): open a short-lived dedicated
+                            // stream. Deliberately plays while deafened — an
+                            // explicit "test my speaker" click should sound.
+                            let chime_len = Duration::from_secs_f64(samples.len() as f64 / 48_000.0);
+                            match start_test_tone::<P>(&audio_backend, &device_id, samples) {
+                                Some(stream) => {
+                                    // Keep the stream alive until the chime has
+                                    // fully drained (+ slack), then the cleanup
+                                    // tick tears it down.
+                                    test_tone = Some((stream, Instant::now() + chime_len + Duration::from_millis(400)));
+                                }
+                                None => {
+                                    warn!(
+                                        "audio: output test failed to open {:?}",
+                                        device_id.as_deref().unwrap_or("default")
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    AudioCommand::RetryDevice { kind } => match kind {
+                        DeviceKind::Input => {
+                            input_retry_attempts = 0;
+                            input_fallback_active = false;
+                            if connection.is_some() {
+                                // Tear down whatever is open (possibly the
+                                // fallback stream) and genuinely re-attempt
+                                // the preferred device.
+                                deactivate_capture!();
+                                stop_transmission::<P>(&mut audio_input, &mut tx_pipeline_handle);
+                                match start_transmission::<P>(
+                                    &audio_backend,
+                                    &selected_input,
+                                    &encoded_tx,
+                                    &audio_settings,
+                                    &tx_pipeline_config,
+                                    &processor_registry,
+                                    &encoder,
+                                    &mut audio_input,
+                                    &mut tx_pipeline_handle,
+                                    &bus.voice,
+                                    &audio_dumper,
+                                    &meter_writer,
+                                    &output_writer,
+                                    &capture_frame_index,
+                                    &was_transmitting,
+                                    &vad_gate_bypass,
+                                    &preview_owns_meter,
+                                ) {
+                                    Ok(()) => {
+                                        input_recovering = false;
+                                        let _ = bus.voice.send(VoiceEvent::SelectedDeviceChanged {
+                                            kind: DeviceKind::Input,
+                                            id: selected_input.clone(),
+                                        });
+                                        sync_transmission!();
+                                    }
+                                    Err(e) => {
+                                        input_recovering = true;
+                                        let _ = bus.voice.send(VoiceEvent::DeviceError {
+                                            kind: DeviceKind::Input,
+                                            message: e.to_string(),
+                                            recovering: true,
+                                        });
+                                    }
+                                }
+                            } else {
+                                // Nothing to open while disconnected — clear
+                                // the fault; the next connect revalidates.
+                                input_recovering = false;
+                                let _ = bus.voice.send(VoiceEvent::SelectedDeviceChanged {
+                                    kind: DeviceKind::Input,
+                                    id: selected_input.clone(),
+                                });
+                            }
+                        }
+                        DeviceKind::Output => {
+                            output_retry_attempts = 0;
+                            playback_stream = None;
+                            playback_producer = None;
+                            if !self_deafened {
+                                open_playback!();
+                                if playback_stream.is_some() {
+                                    let _ = bus.voice.send(VoiceEvent::SelectedDeviceChanged {
+                                        kind: DeviceKind::Output,
+                                        id: selected_output.clone(),
+                                    });
+                                } else {
+                                    let _ = bus.voice.send(VoiceEvent::DeviceError {
+                                        kind: DeviceKind::Output,
+                                        message: format!(
+                                            "failed to open output device {:?}",
+                                            selected_output.as_deref().unwrap_or("default")
+                                        ),
+                                        recovering: true,
+                                    });
+                                }
+                            } else {
+                                // Deafened: playback stays intentionally down;
+                                // clear the fault so the banner drops.
+                                output_recovering = false;
+                                let _ = bus.voice.send(VoiceEvent::SelectedDeviceChanged {
+                                    kind: DeviceKind::Output,
+                                    id: selected_output.clone(),
+                                });
+                            }
+                        }
+                    },
 
                     AudioCommand::UpdateSettings { settings } => {
                         // When the incoming settings are identical to what the
@@ -1510,9 +1802,13 @@ async fn run_audio_task<P: Platform>(
                                 &capture_frame_index,
                                 &was_transmitting,
                                 &vad_gate_bypass,
+                                &preview_owns_meter,
                             )
                         {
                             capture_is_active = false;
+                            // Arm the recovery loop — same rationale as the
+                            // connect-time failure path.
+                            input_recovering = true;
                             let _ = bus.voice.send(VoiceEvent::DeviceUnavailable {
                                 kind: DeviceKind::Input,
                                 message: e.to_string(),
@@ -1579,9 +1875,13 @@ async fn run_audio_task<P: Platform>(
                                 &capture_frame_index,
                                 &was_transmitting,
                                 &vad_gate_bypass,
+                                &preview_owns_meter,
                             )
                         {
                             capture_is_active = false;
+                            // Arm the recovery loop — same rationale as the
+                            // connect-time failure path.
+                            input_recovering = true;
                             let _ = bus.voice.send(VoiceEvent::DeviceUnavailable {
                                 kind: DeviceKind::Input,
                                 message: e.to_string(),
@@ -1907,6 +2207,11 @@ async fn run_audio_task<P: Platform>(
             _ = cleanup_interval.tick() => {
                 cleanup_stale_users(&user_audio, &state, &bus.voice);
                 gc_orphaned_users(&mut user_audio, &room_members, Instant::now());
+                // Tear down the output-test stream once its chime has fully
+                // drained (deadline includes slack past the sample count).
+                if test_tone.as_ref().is_some_and(|(_, deadline)| Instant::now() >= *deadline) {
+                    test_tone = None;
+                }
             }
 
             // Detect a capture/playback device that died mid-session (unplug,
@@ -1961,10 +2266,13 @@ async fn run_audio_task<P: Platform>(
                             &capture_frame_index,
                             &was_transmitting,
                             &vad_gate_bypass,
+                            &preview_owns_meter,
                         ) {
                             Ok(()) => {
                                 info!("audio: capture device re-opened");
                                 input_recovering = false;
+                                input_retry_attempts = 0;
+                                input_fallback_active = false;
                                 // Re-confirm the now-working selection; the
                                 // projection clears the input fault on this.
                                 let _ = bus.voice.send(VoiceEvent::SelectedDeviceChanged {
@@ -1975,19 +2283,70 @@ async fn run_audio_task<P: Platform>(
                                 sync_transmission!();
                             }
                             Err(e) => {
-                                // Still gone — keep recovering, retry next tick
-                                // (audio_input stays None, input_recovering stays true).
-                                let _ = bus.voice.send(VoiceEvent::DeviceError {
-                                    kind: DeviceKind::Input,
-                                    message: e.to_string(),
-                                    recovering: true,
-                                });
+                                input_retry_attempts += 1;
+                                // After enough consecutive failures, stop
+                                // hammering the vanished device and fall back
+                                // to the system default so the user isn't
+                                // silently transmit-dead forever. The
+                                // preferred device is only re-attempted on
+                                // reconnect / device change / Retry (see
+                                // DEVICE_FALLBACK_ATTEMPTS).
+                                let mut fell_back = false;
+                                if input_retry_attempts >= DEVICE_FALLBACK_ATTEMPTS
+                                    && selected_input.is_some()
+                                    && start_transmission::<P>(
+                                        &audio_backend,
+                                        &None,
+                                        &encoded_tx,
+                                        &audio_settings,
+                                        &tx_pipeline_config,
+                                        &processor_registry,
+                                        &encoder,
+                                        &mut audio_input,
+                                        &mut tx_pipeline_handle,
+                                        &bus.voice,
+                                        &audio_dumper,
+                                        &meter_writer,
+                                        &output_writer,
+                                        &capture_frame_index,
+                                        &was_transmitting,
+                                        &vad_gate_bypass,
+                                        &preview_owns_meter,
+                                    )
+                                    .is_ok()
+                                {
+                                    fell_back = true;
+                                    input_fallback_active = true;
+                                    input_recovering = false;
+                                    input_retry_attempts = 0;
+                                    warn!("audio: capture fell back to the system default device");
+                                    // Non-recovering fault: steady state with
+                                    // a Retry affordance, not a spinner.
+                                    let _ = bus.voice.send(VoiceEvent::DeviceError {
+                                        kind: DeviceKind::Input,
+                                        message: "selected microphone unavailable — using the system default instead"
+                                            .to_string(),
+                                        recovering: false,
+                                    });
+                                    sync_transmission!();
+                                }
+                                if !fell_back {
+                                    // Still gone — keep recovering, retry next tick
+                                    // (audio_input stays None, input_recovering stays true).
+                                    let _ = bus.voice.send(VoiceEvent::DeviceError {
+                                        kind: DeviceKind::Input,
+                                        message: e.to_string(),
+                                        recovering: true,
+                                    });
+                                }
                             }
                         }
                     } else {
                         // Disconnected while device was already dead. Clear the
                         // flag: ConnectionEstablished will try a fresh open.
                         input_recovering = false;
+                        input_retry_attempts = 0;
+                        input_fallback_active = false;
                         let _ = bus.voice.send(VoiceEvent::DeviceError {
                             kind: DeviceKind::Input,
                             message: "capture device lost".to_string(),
@@ -2009,13 +2368,13 @@ async fn run_audio_task<P: Platform>(
                         playback_stream = None;
                         playback_producer = None;
                     }
-                    output_recovering = true;
+                    // (open_playback! below owns the recovering flag: failure
+                    // arms it, success clears it.)
 
                     if !self_deafened {
                         open_playback!();
                         if playback_stream.is_some() {
                             info!("audio: playback device re-opened");
-                            output_recovering = false;
                             // Re-confirm the now-working selection; the
                             // projection clears the output fault on this.
                             let _ = bus.voice.send(VoiceEvent::SelectedDeviceChanged {
@@ -2023,25 +2382,67 @@ async fn run_audio_task<P: Platform>(
                                 id: selected_output.clone(),
                             });
                         } else {
-                            // Still failing — keep recovering, retry next tick.
-                            let _ = bus.voice.send(VoiceEvent::DeviceError {
-                                kind: DeviceKind::Output,
-                                message: format!(
-                                    "failed to re-open output device {:?}",
-                                    selected_output.as_deref().unwrap_or("default")
-                                ),
-                                recovering: true,
-                            });
+                            output_retry_attempts += 1;
+                            // Same fallback policy as capture: after enough
+                            // failed re-opens of a specific device, use the
+                            // system default so the user isn't silent forever.
+                            let mut fell_back = false;
+                            if output_retry_attempts >= DEVICE_FALLBACK_ATTEMPTS && selected_output.is_some() {
+                                open_playback!(@dev &None);
+                                if playback_stream.is_some() {
+                                    fell_back = true;
+                                    warn!("audio: playback fell back to the system default device");
+                                    let _ = bus.voice.send(VoiceEvent::DeviceError {
+                                        kind: DeviceKind::Output,
+                                        message: "selected speaker unavailable — using the system default instead"
+                                            .to_string(),
+                                        recovering: false,
+                                    });
+                                }
+                            }
+                            if !fell_back {
+                                // Still failing — keep recovering, retry next tick.
+                                let _ = bus.voice.send(VoiceEvent::DeviceError {
+                                    kind: DeviceKind::Output,
+                                    message: format!(
+                                        "failed to re-open output device {:?}",
+                                        selected_output.as_deref().unwrap_or("default")
+                                    ),
+                                    recovering: true,
+                                });
+                            }
                         }
                     } else {
                         // Intentionally deafened — clear the flag so the
                         // health tick doesn't spin; undeafen will re-open.
                         output_recovering = false;
+                        output_retry_attempts = 0;
                         let _ = bus.voice.send(VoiceEvent::DeviceError {
                             kind: DeviceKind::Output,
                             message: "playback device lost".to_string(),
                             recovering: false,
                         });
+                    }
+                }
+
+                // --- Mic preview ---
+                // Keep the connection-independent preview alive: drop a dead
+                // stream (meter back to "no signal") and quietly retry the
+                // requested device each tick until it opens or the preview
+                // is stopped.
+                if let Some(dev) = preview_requested.clone() {
+                    if preview_input.as_ref().is_some_and(|s| !s.is_healthy()) {
+                        warn!("audio: mic preview device died");
+                        preview_input = None;
+                        preview_owns_meter.store(false, Ordering::Relaxed);
+                        meter_task_writer.store(crate::meter::MeterSnapshot::default());
+                    }
+                    if preview_input.is_none()
+                        && let Ok(stream) = open_mic_preview::<P>(&audio_backend, &dev, &meter_writer)
+                    {
+                        preview_input = Some(stream);
+                        preview_owns_meter.store(true, Ordering::Relaxed);
+                        info!("audio: mic preview (re)opened");
                     }
                 }
             }
@@ -2086,6 +2487,7 @@ fn start_transmission<P: Platform>(
     capture_frame_index: &Arc<AtomicU64>,
     was_transmitting: &Arc<AtomicBool>,
     vad_gate_bypass: &Arc<AtomicBool>,
+    preview_owns_meter: &Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     if audio_input.is_some() {
         return Ok(()); // Stream already exists
@@ -2163,6 +2565,10 @@ fn start_transmission<P: Platform>(
     // Live "voice mode is PTT" flag — see its definition in `run_audio_task`
     // for why PTT overrides the pipeline's VAD suppress decision.
     let vad_gate_bypass_for_callback = Arc::clone(vad_gate_bypass);
+
+    // While the Devices-tab mic preview is live it owns the meter snapshot;
+    // this callback must not fight it for the single-producer channel.
+    let preview_owns_meter_cb = Arc::clone(preview_owns_meter);
 
     // Discard the first few frames to avoid stale samples from the hardware buffer.
     // When an audio stream starts, the hardware often delivers stale/garbage data
@@ -2261,11 +2667,15 @@ fn start_transmission<P: Platform>(
             // Publish a fresh meter snapshot for the UI. The writer
             // recycles its buffer, so in steady state this doesn't
             // allocate in the audio callback. No event-bus traffic for
-            // the 50 Hz metering rate.
-            meter_for_callback.store(crate::meter::MeterSnapshot {
-                input_pre: crate::meter::Level::Db(pre_level_db),
-                input_post: crate::meter::Level::Db(post_level_db),
-            });
+            // the 50 Hz metering rate. Skipped while the mic preview owns
+            // the meter (Settings → Devices open), so two capture
+            // callbacks never fight over the snapshot.
+            if !preview_owns_meter_cb.load(std::sync::atomic::Ordering::Relaxed) {
+                meter_for_callback.store(crate::meter::MeterSnapshot {
+                    input_pre: crate::meter::Level::Db(pre_level_db),
+                    input_post: crate::meter::Level::Db(post_level_db),
+                });
+            }
             // Emit a transmitting transition only on edge (VAD on/off).
             // This is still an edge-triggered event the projection
             // folds into AudioState::is_transmitting and that SFX/toast
@@ -2384,6 +2794,81 @@ fn stop_transmission<P: Platform>(
     *audio_input = None;
     *pipeline_handle = None;
     info!("Destroyed audio input stream");
+}
+
+/// Open a connection-independent microphone preview stream on `device_id`
+/// (`None` = system default).
+///
+/// The stream's only job is answering "is this mic alive?": each captured
+/// frame's raw RMS level is published to the meter snapshot (`input_pre`;
+/// `input_post` reads Unmeasured since no pipeline runs). Nothing is encoded
+/// or transmitted. The caller flips `preview_owns_meter` on success so the
+/// connection capture callback stays off the meter while the preview lives.
+fn open_mic_preview<P: Platform>(
+    audio_backend: &P::AudioBackend,
+    device_id: &Option<String>,
+    meter_writer: &crate::snapshot::SnapshotWriter<crate::meter::MeterSnapshot>,
+) -> anyhow::Result<CapStream<P>> {
+    let mut meter = meter_writer.clone();
+    let stream = audio_backend.open_input(
+        device_id.as_deref(),
+        Box::new(move |samples| {
+            let db = rumble_audio::calculate_rms_db(samples);
+            meter.store(crate::meter::MeterSnapshot {
+                input_pre: crate::meter::Level::Db(db),
+                input_post: crate::meter::Level::Unmeasured,
+            });
+        }),
+    )?;
+    // Unlike the connection capture, a preview exists to run: arm it now.
+    stream.set_active(true);
+    Ok(stream)
+}
+
+/// Open a short-lived output stream on `device_id` and play `samples`
+/// through it once (the Devices-tab test chime).
+///
+/// The samples are pre-loaded into a dedicated SPSC ring whose consumer
+/// lives in the device callback; once drained the callback emits silence.
+/// The caller keeps the returned stream alive until the chime has played
+/// out, then drops it (see the cleanup tick).
+fn start_test_tone<P: Platform>(
+    audio_backend: &P::AudioBackend,
+    device_id: &Option<String>,
+    samples: Vec<f32>,
+) -> Option<PlayStream<P>> {
+    let (mut producer, mut consumer) = RingBuffer::<f32>::new(samples.len().max(1));
+    if let Ok(mut chunk) = producer.write_chunk(samples.len()) {
+        let (first, second) = chunk.as_mut_slices();
+        let split = first.len();
+        first.copy_from_slice(&samples[..split]);
+        second.copy_from_slice(&samples[split..split + second.len()]);
+        chunk.commit_all();
+    }
+    match audio_backend.open_output(
+        device_id.as_deref(),
+        Box::new(move |output: &mut [f32]| {
+            let n = consumer.slots().min(output.len());
+            if n > 0
+                && let Ok(chunk) = consumer.read_chunk(n)
+            {
+                let (first, second) = chunk.as_slices();
+                output[..first.len()].copy_from_slice(first);
+                output[first.len()..first.len() + second.len()].copy_from_slice(second);
+                chunk.commit_all();
+            }
+            output[n..].fill(0.0);
+        }),
+    ) {
+        Ok(stream) => {
+            info!("audio: output test tone started");
+            Some(stream)
+        }
+        Err(e) => {
+            error!("audio: failed to open output for test tone: {}", e);
+            None
+        }
+    }
 }
 
 /// PCM cushion (in samples) the playback filler builds before it starts
