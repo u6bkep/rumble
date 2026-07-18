@@ -967,6 +967,253 @@ struct TeardownRequest {
     generation: u64,
 }
 
+/// Parameters of the most recent user-initiated connect (or certificate
+/// acceptance). Kept by the connection task so the automatic reconnect
+/// loop can retry the same server/identity after an unexpected loss.
+#[derive(Clone)]
+struct ConnectParams {
+    addr: String,
+    name: String,
+    public_key: [u8; 32],
+    password: Option<String>,
+}
+
+/// Why a connect attempt was started. Decides how its failure surfaces:
+/// manual attempts report `ConnectionLost` and stop; reconnect attempts
+/// reschedule themselves with exponential backoff.
+#[derive(Clone, Copy, Debug)]
+enum AttemptKind {
+    /// Explicit user action — `Command::Connect` or `AcceptCertificate`.
+    Manual,
+    /// Automatic retry after an unexpected connection loss; carries the
+    /// 1-based attempt number.
+    Reconnect { attempt: u32 },
+}
+
+/// What [`connect_to_server`] hands back on success.
+type ConnectSuccess<T> = (
+    T,   // connected transport
+    u64, // user_id
+    Vec<rumble_protocol::Room>,
+    Vec<rumble_protocol::User>,
+    Vec<rumble_protocol::Group>,
+    Vec<rumble_protocol::SlashCommand>,
+    SessionIdentity,
+);
+
+/// A completed connect attempt, delivered from its spawned task back into
+/// the connection task's select loop. Attempts run off-task so the command
+/// loop stays responsive (cancel, disconnect, a superseding connect) while
+/// a handshake is in flight. Tagged with the attempt generation so a
+/// result that raced a newer connect/cancel is recognized as stale — its
+/// transport is closed instead of installed.
+struct ConnectAttempt<T> {
+    generation: u64,
+    kind: AttemptKind,
+    params: ConnectParams,
+    /// Holder the TLS verifier fills in when the server presented an
+    /// unknown self-signed certificate (drives the accept-cert prompt).
+    captured_cert: CapturedCert,
+    result: anyhow::Result<ConnectSuccess<T>>,
+}
+
+/// A scheduled auto-reconnect: attempt number and when to fire.
+struct PendingReconnect {
+    attempt: u32,
+    deadline: tokio::time::Instant,
+}
+
+/// Ceiling for the reconnect backoff schedule.
+const RECONNECT_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Delay before reconnect attempt `n` (1-based): 1s, 2s, 4s, … capped at
+/// [`RECONNECT_MAX_BACKOFF`].
+fn reconnect_backoff(attempt: u32) -> std::time::Duration {
+    let exp = attempt.saturating_sub(1).min(5); // 2^5 = 32s, above the cap
+    std::time::Duration::from_secs(1u64 << exp).min(RECONNECT_MAX_BACKOFF)
+}
+
+/// Spawn a connect attempt as its own task, bounded by
+/// [`HANDSHAKE_TIMEOUT`]. The outcome (success, failure, or timeout — a
+/// timeout is reported as a plain failure so every connect error takes
+/// the same visible path) is delivered through `result_tx`; the caller
+/// decides what to do with it based on the tagged generation and kind.
+fn spawn_connect_attempt<T: Transport>(
+    generation: u64,
+    kind: AttemptKind,
+    params: ConnectParams,
+    config: ConnectConfig,
+    key_signer: Arc<dyn KeySigning>,
+    result_tx: mpsc::UnboundedSender<ConnectAttempt<T>>,
+) {
+    let captured_cert = new_captured_cert();
+    let captured_for_task = captured_cert.clone();
+    tokio::spawn(async move {
+        let result = match tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            connect_to_server::<T>(
+                &params.addr,
+                &params.name,
+                &params.public_key,
+                key_signer.as_ref(),
+                params.password.as_deref(),
+                &config,
+                captured_for_task,
+            ),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_elapsed) => Err(anyhow::anyhow!(
+                "Connection to {} timed out after {}s",
+                params.addr,
+                HANDSHAKE_TIMEOUT.as_secs()
+            )),
+        };
+        let _ = result_tx.send(ConnectAttempt {
+            generation,
+            kind,
+            params,
+            captured_cert,
+            result,
+        });
+    });
+}
+
+/// Install a freshly-authenticated session into the connection task:
+/// emit the `Connected` + `FullStateReplaced` transitions on the bus,
+/// notify the audio task, create the file-transfer plugin, and spawn the
+/// receiver and stream-dispatch tasks. Returns
+/// `(transport, close_flag, file_transfer_plugin)` for the caller to
+/// store in its task locals (the caller also publishes the plugin to the
+/// shared slot). Shared by every path that lands a session: manual
+/// connect, certificate-acceptance retry, and automatic reconnect.
+#[allow(clippy::too_many_arguments)] // private helper; bundling its args would just push churn
+fn install_session<P: Platform>(
+    mut new_transport: P::Transport,
+    user_id: u64,
+    rooms: Vec<rumble_protocol::Room>,
+    users: Vec<rumble_protocol::User>,
+    groups: Vec<rumble_protocol::Group>,
+    slash_commands: Vec<rumble_protocol::SlashCommand>,
+    session_public_key: [u8; 32],
+    session_id: [u8; 32],
+    config: &ConnectConfig,
+    audio_task: &AudioTaskHandle,
+    state: &Arc<RwLock<State>>,
+    command_tx: &mpsc::UnboundedSender<Command>,
+    file_transfer_slot: &Arc<RwLock<Option<Arc<dyn FileTransferPlugin>>>>,
+    events: &EventSink,
+    bus: &crate::projection::EventBus,
+    teardown_tx: &mpsc::UnboundedSender<TeardownRequest>,
+    ft_speed_limits: &rumble_client_traits::TransferSpeedLimits,
+    conn_gen: &mut u64,
+) -> (P::Transport, Arc<AtomicBool>, Option<Arc<dyn FileTransferPlugin>>) {
+    // Connection-identity transition via the projection.
+    let _ = bus.connection.send(crate::ConnectionEvent::Connected {
+        server_name: "Rumble Server".to_string(),
+        user_id,
+        session_public_key,
+        session_id,
+    });
+    // Pre-compute our room from the connect-time user list (falling back
+    // to root if missing).
+    let my_room_uuid = users
+        .iter()
+        .find(|u| u.user_id == user_id)
+        .map(|u| u.current_room)
+        .unwrap_or(ROOT_ROOM_UUID);
+
+    // Per-room effective permissions for the FullStateReplaced payload
+    // (server-computed).
+    let mut per_room_permissions: HashMap<Uuid, u32> = HashMap::new();
+    for room in &rooms {
+        per_room_permissions.insert(room.id, room.effective_permissions);
+    }
+
+    let _ = bus.room.send(crate::RoomEvent::FullStateReplaced {
+        rooms,
+        users,
+        groups,
+        slash_commands,
+        per_room_permissions,
+    });
+    let _ = bus
+        .room
+        .send(crate::RoomEvent::SelfMovedToRoom { room_id: my_room_uuid });
+
+    // Notify audio task of new connection
+    audio_task.send(AudioCommand::ConnectionEstablished {
+        datagram: Arc::new(new_transport.datagram_handle()),
+        my_user_id: user_id,
+    });
+
+    // Split off the receive stream for the receiver task
+    let recv_stream = new_transport.take_recv();
+
+    // Get bi-stream handles: one for dispatch, one for the relay plugin
+    let bi_handle = new_transport.bi_stream_handle();
+    let opener_handle = new_transport.bi_stream_handle();
+
+    // Create the file transfer relay plugin (if platform supports it)
+    let downloads_dir = config
+        .download_dir
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join("rumble_downloads"));
+    let opener: Arc<dyn rumble_client_traits::StreamOpener> =
+        Arc::new(rumble_client_traits::BiStreamOpener::new(opener_handle));
+    let event_sink = plugin_event_sink(events.clone(), bus.clone());
+    let ft_arc: Option<Arc<dyn FileTransferPlugin>> =
+        P::create_file_transfer_plugin(opener, downloads_dir, Some(event_sink), ft_speed_limits.clone());
+
+    // Seed the plugin's room id from the connect-time computation above,
+    // NOT from `state.my_room_id`: the projection applies `SelfMovedToRoom`
+    // asynchronously, so a state read here can race it and miss — leaving
+    // the plugin without a room id until the next room change. Later moves
+    // arrive via the receiver task (spawned below), so the projection
+    // always finds the slot populated for them.
+    if let Some(ft) = &ft_arc {
+        ft.set_room_id(my_room_uuid.to_string());
+    }
+
+    let ft_for_dispatch: Option<Arc<dyn FileTransferPlugin>> = ft_arc.clone();
+
+    // Spawn receiver task for reliable messages
+    let close_flag = Arc::new(AtomicBool::new(false));
+    *conn_gen += 1;
+    let teardown_tx_clone = teardown_tx.clone();
+    let generation = *conn_gen;
+    let state_clone = state.clone();
+    let audio_task_clone = audio_task.clone();
+    let command_tx_clone = command_tx.clone();
+    let ft_slot_for_recv = file_transfer_slot.clone();
+    let bus_for_recv = bus.clone();
+    let events_for_recv = events.clone();
+    let close_flag_for_recv = close_flag.clone();
+    tokio::spawn(async move {
+        run_receiver_task(
+            recv_stream,
+            state_clone,
+            audio_task_clone,
+            command_tx_clone,
+            ft_slot_for_recv,
+            bus_for_recv,
+            events_for_recv,
+            close_flag_for_recv,
+            teardown_tx_clone,
+            generation,
+        )
+        .await;
+    });
+
+    // Spawn stream dispatch task for server-initiated bi-directional streams
+    tokio::spawn(async move {
+        run_stream_dispatch(bi_handle, ft_for_dispatch).await;
+    });
+
+    (new_transport, close_flag, ft_arc)
+}
+
 /// A [`BackendEvent`] sender that also schedules a UI frame.
 ///
 /// The UI drains the `BackendEvent` channel only while building a frame,
@@ -1046,6 +1293,23 @@ async fn run_connection_task<P: Platform>(
     let (teardown_tx, mut teardown_rx) = mpsc::unbounded_channel::<TeardownRequest>();
     let mut conn_gen: u64 = 0;
 
+    // Channel for spawned connect attempts to deliver their outcome (see
+    // [`ConnectAttempt`]). `attempt_gen` identifies the newest attempt;
+    // bumping it (new connect, cancel, disconnect) orphans anything still
+    // in flight.
+    let (connect_result_tx, mut connect_result_rx) = mpsc::unbounded_channel::<ConnectAttempt<P::Transport>>();
+    let mut attempt_gen: u64 = 0;
+
+    // Auto-reconnect bookkeeping. `last_connect` remembers the params of
+    // the most recent user-initiated connect; `reconnect` is the pending
+    // backoff timer; `intentional_close` marks that the next teardown
+    // request for the current connection is the result of a local,
+    // deliberate close (Disconnect / a superseding Connect) and must not
+    // engage the reconnect loop. Reset on every installed session.
+    let mut last_connect: Option<ConnectParams> = None;
+    let mut reconnect: Option<PendingReconnect> = None;
+    let mut intentional_close = false;
+
     loop {
         tokio::select! {
             Some(td) = teardown_rx.recv() => {
@@ -1069,6 +1333,180 @@ async fn run_connection_task<P: Platform>(
                     }
                     file_transfer = None;
                     publish_ft(&file_transfer);
+
+                    // Unexpected end of an established session → engage
+                    // auto-reconnect, unless this task initiated the close
+                    // or the server threw us out on purpose (kick/ban —
+                    // `state.kicked` is set by the projection from the
+                    // UserKicked message that precedes the server's close;
+                    // re-checked at fire time to close the tiny window
+                    // where the projection hasn't applied it yet).
+                    if !intentional_close && reconnect.is_none() {
+                        if read_state(&state).kicked.is_some() {
+                            info!("Not auto-reconnecting: kicked by server");
+                        } else if let Some(params) = last_connect.as_ref() {
+                            let delay = reconnect_backoff(1);
+                            info!(addr = %params.addr, delay_s = delay.as_secs(), "Connection lost; scheduling auto-reconnect");
+                            let _ = bus.connection.send(crate::ConnectionEvent::ReconnectPending {
+                                server_addr: params.addr.clone(),
+                                attempt: 1,
+                                error: None,
+                            });
+                            reconnect = Some(PendingReconnect {
+                                attempt: 1,
+                                deadline: tokio::time::Instant::now() + delay,
+                            });
+                        }
+                    }
+                }
+            }
+            // Pending auto-reconnect timer. Idles forever when no
+            // reconnect is scheduled.
+            _ = async {
+                match reconnect.as_ref() {
+                    Some(p) => tokio::time::sleep_until(p.deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let Some(pending) = reconnect.take() else { continue };
+                // A manual connect may have raced the timer and already
+                // installed a session — nothing to do.
+                if transport.is_some() {
+                    continue;
+                }
+                // Kick/ban suppression (see the teardown branch): by the
+                // time the first backoff elapses the projection has long
+                // since applied any Kicked event that raced scheduling.
+                if read_state(&state).kicked.is_some() {
+                    info!("Abandoning auto-reconnect: kicked by server");
+                    let _ = bus.connection.send(crate::ConnectionEvent::ConnectionLost {
+                        error: "Disconnected by server".to_string(),
+                    });
+                    continue;
+                }
+                let Some(params) = last_connect.clone() else { continue };
+                info!(attempt = pending.attempt, addr = %params.addr, "Attempting automatic reconnect");
+                attempt_gen += 1;
+                spawn_connect_attempt::<P::Transport>(
+                    attempt_gen,
+                    AttemptKind::Reconnect { attempt: pending.attempt },
+                    params,
+                    config.clone(),
+                    key_signer.clone(),
+                    connect_result_tx.clone(),
+                );
+            }
+            Some(attempt) = connect_result_rx.recv() => {
+                if attempt.generation != attempt_gen {
+                    // Superseded while in flight (newer connect, cancel,
+                    // or disconnect). If it succeeded anyway, close the
+                    // orphaned transport so the server doesn't keep a
+                    // ghost presence.
+                    if let Ok((t, ..)) = attempt.result {
+                        debug!("Discarding stale connect attempt result");
+                        tokio::spawn(async move { t.close().await; });
+                    }
+                    continue;
+                }
+                match attempt.result {
+                    Ok((new_transport, user_id, rooms, users, groups, slash_commands, session_info)) => {
+                        let (t, close_flag, ft) = install_session::<P>(
+                            new_transport,
+                            user_id,
+                            rooms,
+                            users,
+                            groups,
+                            slash_commands,
+                            session_info.session_public_key,
+                            session_info.session_id,
+                            &config,
+                            &audio_task,
+                            &state,
+                            &command_tx,
+                            &file_transfer_slot,
+                            &events,
+                            &bus,
+                            &teardown_tx,
+                            &ft_speed_limits,
+                            &mut conn_gen,
+                        );
+                        transport = Some(t);
+                        local_close = Some(close_flag);
+                        file_transfer = ft;
+                        publish_ft(&file_transfer);
+                        client_name = attempt.params.name.clone();
+                        _session_identity = Some(session_info);
+                        intentional_close = false;
+                        reconnect = None;
+                        if matches!(attempt.kind, AttemptKind::Reconnect { .. }) {
+                            info!(addr = %attempt.params.addr, "Automatic reconnect succeeded");
+                            let _ = bus.chat.send(crate::ChatEvent::SystemNotice {
+                                text: format!("Reconnected to {}", attempt.params.addr),
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        // An unknown self-signed certificate needs the user
+                        // regardless of what kind of attempt hit it — for a
+                        // reconnect it means the server's cert changed while
+                        // we were away, so the automatic loop must stop and
+                        // hand over to the accept-cert prompt.
+                        if let Some(cert_info) = take_captured_cert(&attempt.captured_cert) {
+                            info!("Self-signed certificate detected, prompting user for acceptance");
+                            let pending = PendingCertificate {
+                                certificate_der: cert_info.certificate_der,
+                                fingerprint: cert_info.fingerprint,
+                                server_name: cert_info.server_name,
+                                server_addr: attempt.params.addr.clone(),
+                                username: attempt.params.name.clone(),
+                                password: attempt.params.password.clone(),
+                                public_key: attempt.params.public_key,
+                            };
+                            let _ = bus.connection.send(crate::ConnectionEvent::CertificatePending {
+                                cert_info: pending,
+                            });
+                            continue;
+                        }
+                        match attempt.kind {
+                            AttemptKind::Manual => {
+                                // Full error chain (`{:#}`) so the real cause
+                                // — DNS, TLS, refused, timeout — survives
+                                // into the UI instead of just the outermost
+                                // context line.
+                                if is_cert_error_message(&e) {
+                                    // Cert verification error but we didn't
+                                    // capture the cert — shouldn't happen,
+                                    // but log and treat as connection failure.
+                                    error!("Certificate verification error but no cert captured: {:#}", e);
+                                    let _ = bus.connection.send(crate::ConnectionEvent::ConnectionLost {
+                                        error: format!("Certificate error: {e:#}"),
+                                    });
+                                } else {
+                                    error!("Connection failed: {:#}", e);
+                                    let _ = bus.connection.send(crate::ConnectionEvent::ConnectionLost {
+                                        error: format!("{e:#}"),
+                                    });
+                                    let _ = bus.chat.send(crate::ChatEvent::SystemNotice {
+                                        text: format!("Failed to connect to {}: {e:#}", attempt.params.addr),
+                                    });
+                                }
+                            }
+                            AttemptKind::Reconnect { attempt: n } => {
+                                let next = n + 1;
+                                let delay = reconnect_backoff(next);
+                                warn!(attempt = n, next_delay_s = delay.as_secs(), "Reconnect attempt failed: {:#}", e);
+                                let _ = bus.connection.send(crate::ConnectionEvent::ReconnectPending {
+                                    server_addr: attempt.params.addr.clone(),
+                                    attempt: next,
+                                    error: Some(format!("{e:#}")),
+                                });
+                                reconnect = Some(PendingReconnect {
+                                    attempt: next,
+                                    deadline: tokio::time::Instant::now() + delay,
+                                });
+                            }
+                        }
+                    }
                 }
             }
             Some(action) = deferred_rx.recv() => {
@@ -1153,7 +1591,11 @@ async fn run_connection_task<P: Platform>(
                         // new session) and close it so the server doesn't
                         // keep a ghost presence until its idle timeout.
                         // The matching teardown request the old receiver
-                        // sends is dropped as stale once `conn_gen` bumps.
+                        // sends must not engage auto-reconnect (this close
+                        // is intentional), and any pending reconnect loop
+                        // is superseded by the explicit user action.
+                        intentional_close = true;
+                        reconnect = None;
                         if let Some(flag) = local_close.take() {
                             flag.store(true, Ordering::SeqCst);
                         }
@@ -1165,167 +1607,31 @@ async fn run_connection_task<P: Platform>(
                             publish_ft(&file_transfer);
                         }
 
-                        client_name = name.clone();
-
                         // Update state to Connecting via projection.
                         let _ = bus.connection.send(crate::ConnectionEvent::ConnectStarted {
                             server_addr: addr.clone(),
                         });
 
-                        // Create a captured cert holder for the verifier to store self-signed certs
-                        let captured_cert = new_captured_cert();
-
-                        // Attempt connection with Ed25519 auth, bounded by a
-                        // handshake timeout so a hung connect/auth falls back
-                        // to Disconnected (retryable) instead of pinning the
-                        // UI on "Connecting…" until the QUIC idle timeout.
-                        let connect_result = match tokio::time::timeout(
-                            HANDSHAKE_TIMEOUT,
-                            connect_to_server::<P::Transport>(&addr, &name, &public_key, key_signer.as_ref(), password.as_deref(), &config, captured_cert.clone()),
-                        ).await {
-                            Ok(r) => r,
-                            Err(_elapsed) => {
-                                warn!(timeout_s = HANDSHAKE_TIMEOUT.as_secs(), "Handshake timed out");
-                                let _ = bus.connection.send(crate::ConnectionEvent::Disconnected);
-                                let _ = bus.chat.send(crate::ChatEvent::SystemNotice {
-                                    text: format!("Connection to {addr} timed out"),
-                                });
-                                continue;
-                            }
+                        // Run the connect attempt off-task (bounded by the
+                        // handshake timeout) so the command loop stays
+                        // responsive — CancelConnect / Disconnect / another
+                        // Connect can supersede it via the generation bump.
+                        let params = ConnectParams {
+                            addr,
+                            name,
+                            public_key,
+                            password,
                         };
-                        match connect_result {
-                            Ok((mut new_transport, user_id, rooms, users, groups, slash_commands, session_info)) => {
-                                // Connection-identity transition via the projection.
-                                let _ = bus.connection.send(crate::ConnectionEvent::Connected {
-                                    server_name: "Rumble Server".to_string(),
-                                    user_id,
-                                    session_public_key: session_info.session_public_key,
-                                    session_id: session_info.session_id,
-                                });
-                                // Pre-compute our room from the connect-time
-                                // user list (falling back to root if missing).
-                                let my_room_uuid = users.iter()
-                                    .find(|u| u.user_id == user_id)
-                                    .map(|u| u.current_room)
-                                    .unwrap_or(ROOT_ROOM_UUID);
-
-                                // Per-room effective permissions for the
-                                // FullStateReplaced payload (server-computed).
-                                let mut per_room_permissions: HashMap<Uuid, u32> = HashMap::new();
-                                for room in &rooms {
-                                    per_room_permissions.insert(room.id, room.effective_permissions);
-                                }
-
-                                let _ = bus.room.send(crate::RoomEvent::FullStateReplaced {
-                                    rooms,
-                                    users,
-                                    groups,
-                                    slash_commands,
-                                    per_room_permissions,
-                                });
-                                let _ = bus.room.send(crate::RoomEvent::SelfMovedToRoom { room_id: my_room_uuid });
-
-                                // Notify audio task of new connection
-                                audio_task.send(AudioCommand::ConnectionEstablished {
-                                    datagram: Arc::new(new_transport.datagram_handle()),
-                                    my_user_id: user_id,
-                                });
-
-                                _session_identity = Some(session_info);
-
-                                // Split off the receive stream for the receiver task
-                                let recv_stream = new_transport.take_recv();
-
-                                // Get bi-stream handles: one for dispatch, one for the relay plugin
-                                let bi_handle = new_transport.bi_stream_handle();
-                                let opener_handle = new_transport.bi_stream_handle();
-
-                                transport = Some(new_transport);
-
-                                // Create the file transfer relay plugin (if platform supports it)
-                                let downloads_dir = config
-                                    .download_dir
-                                    .clone()
-                                    .unwrap_or_else(|| std::env::temp_dir().join("rumble_downloads"));
-                                let opener: Arc<dyn rumble_client_traits::StreamOpener> =
-                                    Arc::new(rumble_client_traits::BiStreamOpener::new(opener_handle));
-                                let event_sink = plugin_event_sink(events.clone(), bus.clone());
-                                let ft_arc: Option<Arc<dyn FileTransferPlugin>> =
-                                    P::create_file_transfer_plugin(opener, downloads_dir, Some(event_sink), ft_speed_limits.clone());
-
-                                // Seed the plugin's room id from the connect-time
-                                // computation above, NOT from `state.my_room_id`:
-                                // the projection applies `SelfMovedToRoom`
-                                // asynchronously, so a state read here can race
-                                // it and miss — leaving the plugin without a
-                                // room id until the next room change. Later
-                                // moves arrive via the receiver task (spawned
-                                // below, after `publish_ft`), so the projection
-                                // always finds the slot populated for them.
-                                if let Some(ft) = &ft_arc {
-                                    ft.set_room_id(my_room_uuid.to_string());
-                                }
-
-                                // Keep a reference for room-change updates,
-                                // and publish to the shared slot so UI threads
-                                // can call into the plugin.
-                                file_transfer = ft_arc.clone();
-                                publish_ft(&file_transfer);
-
-                                let ft_for_dispatch: Option<Arc<dyn FileTransferPlugin>> = ft_arc.clone();
-
-                                // Spawn receiver task for reliable messages
-                                let close_flag = Arc::new(AtomicBool::new(false));
-                                local_close = Some(close_flag.clone());
-                                conn_gen += 1;
-                                let teardown_tx_clone = teardown_tx.clone();
-                                let generation = conn_gen;
-                                let state_clone = state.clone();
-                                let audio_task_clone = audio_task.clone();
-                                let command_tx_clone = command_tx.clone();
-                                let ft_slot_for_recv = file_transfer_slot.clone();
-                                let bus_for_recv = bus.clone();
-                                let events_for_recv = events.clone();
-                                tokio::spawn(async move {
-                                    run_receiver_task(recv_stream, state_clone, audio_task_clone, command_tx_clone, ft_slot_for_recv, bus_for_recv, events_for_recv, close_flag, teardown_tx_clone, generation).await;
-                                });
-
-                                // Spawn stream dispatch task for server-initiated bi-directional streams
-                                tokio::spawn(async move {
-                                    run_stream_dispatch(bi_handle, ft_for_dispatch).await;
-                                });
-                            }
-                            Err(e) => {
-                                // Check if the verifier captured a self-signed certificate
-                                if let Some(cert_info) = take_captured_cert(&captured_cert) {
-                                    info!("Self-signed certificate detected, prompting user for acceptance");
-                                    let pending = PendingCertificate {
-                                        certificate_der: cert_info.certificate_der,
-                                        fingerprint: cert_info.fingerprint,
-                                        server_name: cert_info.server_name,
-                                        server_addr: addr.clone(),
-                                        username: name.clone(),
-                                        password: password.clone(),
-                                        public_key,
-                                    };
-                                    let _ = bus.connection.send(crate::ConnectionEvent::CertificatePending {
-                                        cert_info: pending,
-                                    });
-                                } else if is_cert_error_message(&e) {
-                                    // Cert verification error but we didn't capture the cert - shouldn't happen
-                                    // but log and treat as connection failure
-                                    error!("Certificate verification error but no cert captured: {}", e);
-                                    let _ = bus.connection.send(crate::ConnectionEvent::ConnectionLost {
-                                        error: format!("Certificate error: {}", e),
-                                    });
-                                } else {
-                                    error!("Connection failed: {}", e);
-                                    let _ = bus.connection.send(crate::ConnectionEvent::ConnectionLost {
-                                        error: e.to_string(),
-                                    });
-                                }
-                            }
-                        }
+                        last_connect = Some(params.clone());
+                        attempt_gen += 1;
+                        spawn_connect_attempt::<P::Transport>(
+                            attempt_gen,
+                            AttemptKind::Manual,
+                            params,
+                            config.clone(),
+                            key_signer.clone(),
+                            connect_result_tx.clone(),
+                        );
                     }
 
                     Command::AcceptCertificate => {
@@ -1359,132 +1665,27 @@ async fn run_connection_task<P: Platform>(
                             // handle construction.
                             config.accepted_certs.push(pending.certificate_der.clone());
 
-                            // Create a new captured cert holder (shouldn't capture again since cert is now trusted)
-                            let captured_cert = new_captured_cert();
-
-                            // Retry connection with the certificate trusted,
-                            // bounded by the same handshake timeout as the
-                            // initial connect.
-                            let connect_result = match tokio::time::timeout(
-                                HANDSHAKE_TIMEOUT,
-                                connect_to_server::<P::Transport>(
-                                    &pending.server_addr,
-                                    &pending.username,
-                                    &pending.public_key,
-                                    key_signer.as_ref(),
-                                    pending.password.as_deref(),
-                                    &config,
-                                    captured_cert,
-                                ),
-                            ).await {
-                                Ok(r) => r,
-                                Err(_elapsed) => {
-                                    warn!(timeout_s = HANDSHAKE_TIMEOUT.as_secs(), "Handshake timed out after certificate acceptance");
-                                    let _ = bus.connection.send(crate::ConnectionEvent::Disconnected);
-                                    let _ = bus.chat.send(crate::ChatEvent::SystemNotice {
-                                        text: format!("Connection to {} timed out", pending.server_addr),
-                                    });
-                                    continue;
-                                }
+                            // Retry the connection with the certificate
+                            // trusted — same off-task attempt path as a
+                            // manual Connect (shouldn't capture a cert again
+                            // since this one is now trusted).
+                            let params = ConnectParams {
+                                addr: pending.server_addr,
+                                name: pending.username,
+                                public_key: pending.public_key,
+                                password: pending.password,
                             };
-                            match connect_result {
-                                Ok((mut new_transport, user_id, rooms, users, groups, slash_commands, session_info)) => {
-                                    let _ = bus.connection.send(crate::ConnectionEvent::Connected {
-                                        server_name: "Rumble Server".to_string(),
-                                        user_id,
-                                        session_public_key: session_info.session_public_key,
-                                        session_id: session_info.session_id,
-                                    });
-                                    let my_room_uuid = users.iter()
-                                        .find(|u| u.user_id == user_id)
-                                        .map(|u| u.current_room)
-                                        .unwrap_or(ROOT_ROOM_UUID);
-                                    let mut per_room_permissions: HashMap<Uuid, u32> = HashMap::new();
-                                    for room in &rooms {
-                                        per_room_permissions.insert(room.id, room.effective_permissions);
-                                    }
-                                    let _ = bus.room.send(crate::RoomEvent::FullStateReplaced {
-                                        rooms,
-                                        users,
-                                        groups,
-                                        slash_commands,
-                                        per_room_permissions,
-                                    });
-                                    let _ = bus.room.send(crate::RoomEvent::SelfMovedToRoom { room_id: my_room_uuid });
-
-                                    // Notify audio task
-                                    audio_task.send(AudioCommand::ConnectionEstablished {
-                                        datagram: Arc::new(new_transport.datagram_handle()),
-                                        my_user_id: user_id,
-                                    });
-
-                                    client_name = pending.username;
-                                    _session_identity = Some(session_info);
-
-                                    // Split off the receive stream for the receiver task
-                                    let recv_stream = new_transport.take_recv();
-
-                                    // Get bi-stream handles: one for dispatch, one for the relay plugin
-                                    let bi_handle = new_transport.bi_stream_handle();
-                                    let opener_handle = new_transport.bi_stream_handle();
-
-                                    transport = Some(new_transport);
-
-                                    // Create the file transfer relay plugin (if platform supports it)
-                                    let downloads_dir = config
-                                        .download_dir
-                                        .clone()
-                                        .unwrap_or_else(|| std::env::temp_dir().join("rumble_downloads"));
-                                    let opener: Arc<dyn rumble_client_traits::StreamOpener> =
-                                        Arc::new(rumble_client_traits::BiStreamOpener::new(opener_handle));
-                                    let event_sink = plugin_event_sink(events.clone(), bus.clone());
-                                    let ft_arc: Option<Arc<dyn FileTransferPlugin>> =
-                                        P::create_file_transfer_plugin(opener, downloads_dir, Some(event_sink), ft_speed_limits.clone());
-
-                                    // Seed the plugin's room id from the
-                                    // connect-time computation above, NOT from
-                                    // `state.my_room_id` — same race rationale
-                                    // as the Connect arm.
-                                    if let Some(ft) = &ft_arc {
-                                        ft.set_room_id(my_room_uuid.to_string());
-                                    }
-
-                                    // Keep a reference for room-change updates,
-                                    // and publish to the shared slot so UI threads
-                                    // can call into the plugin.
-                                    file_transfer = ft_arc.clone();
-                                    publish_ft(&file_transfer);
-
-                                    let ft_for_dispatch: Option<Arc<dyn FileTransferPlugin>> = ft_arc.clone();
-
-                                    // Spawn receiver task
-                                    let close_flag = Arc::new(AtomicBool::new(false));
-                                    local_close = Some(close_flag.clone());
-                                    conn_gen += 1;
-                                    let teardown_tx_clone = teardown_tx.clone();
-                                    let generation = conn_gen;
-                                    let state_clone = state.clone();
-                                    let audio_task_clone = audio_task.clone();
-                                    let command_tx_clone = command_tx.clone();
-                                    let ft_slot_for_recv = file_transfer_slot.clone();
-                                    let bus_for_recv = bus.clone();
-                                    let events_for_recv = events.clone();
-                                    tokio::spawn(async move {
-                                        run_receiver_task(recv_stream, state_clone, audio_task_clone, command_tx_clone, ft_slot_for_recv, bus_for_recv, events_for_recv, close_flag, teardown_tx_clone, generation).await;
-                                    });
-
-                                    // Spawn stream dispatch task for server-initiated bi-directional streams
-                                    tokio::spawn(async move {
-                                        run_stream_dispatch(bi_handle, ft_for_dispatch).await;
-                                    });
-                                }
-                                Err(e) => {
-                                    error!("Connection failed after accepting certificate: {}", e);
-                                    let _ = bus.connection.send(crate::ConnectionEvent::ConnectionLost {
-                                        error: e.to_string(),
-                                    });
-                                }
-                            }
+                            last_connect = Some(params.clone());
+                            reconnect = None;
+                            attempt_gen += 1;
+                            spawn_connect_attempt::<P::Transport>(
+                                attempt_gen,
+                                AttemptKind::Manual,
+                                params,
+                                config.clone(),
+                                key_signer.clone(),
+                                connect_result_tx.clone(),
+                            );
                         } else {
                             warn!("AcceptCertificate received but no certificate pending");
                         }
@@ -1498,7 +1699,32 @@ async fn run_connection_task<P: Platform>(
                         let _ = bus.connection.send(crate::ConnectionEvent::Disconnected);
                     }
 
+                    Command::CancelConnect => {
+                        // Cancel an in-flight connect attempt and/or a
+                        // pending auto-reconnect loop. While connected this
+                        // is a no-op (the attempt already landed; use
+                        // Disconnect to leave the session).
+                        if transport.is_some() {
+                            debug!("CancelConnect ignored: already connected");
+                            continue;
+                        }
+                        info!("Connect cancelled by user");
+                        reconnect = None;
+                        // Orphan any in-flight attempt — when its result
+                        // arrives with a stale generation it is dropped and
+                        // its transport (if any) closed.
+                        attempt_gen += 1;
+                        let _ = bus.connection.send(crate::ConnectionEvent::Disconnected);
+                    }
+
                     Command::Disconnect => {
+                        // User-initiated: cancel any pending auto-reconnect,
+                        // orphan any in-flight connect attempt, and make sure
+                        // the teardown request the receiver sends doesn't
+                        // re-engage the reconnect loop.
+                        reconnect = None;
+                        attempt_gen += 1;
+                        intentional_close = true;
                         // Mark this as a local teardown *before* closing the
                         // transport, so the receiver task — which wakes on the
                         // close — reports `Disconnected`, not `ConnectionLost`.
@@ -2227,15 +2453,7 @@ async fn connect_to_server<T: Transport>(
     password: Option<&str>,
     config: &ConnectConfig,
     captured_cert: CapturedCert,
-) -> anyhow::Result<(
-    T,
-    u64, // user_id
-    Vec<rumble_protocol::Room>,
-    Vec<rumble_protocol::User>,
-    Vec<rumble_protocol::Group>,
-    Vec<rumble_protocol::SlashCommand>,
-    SessionIdentity,
-)> {
+) -> anyhow::Result<ConnectSuccess<T>> {
     info!(server_addr = %addr, client_name, "Connecting to server");
 
     // Build TlsConfig from ConnectConfig. We pass raw file bytes through —
@@ -2448,15 +2666,6 @@ async fn run_receiver_task(
         }
     }
 
-    // Hand the connection-task locals back for release: the connection
-    // task still holds the transport and file-transfer plugin for this
-    // connection and has no other way to learn the read side is gone.
-    // Harmless when the close was local (the request is idempotent /
-    // dropped as stale); essential on a server-side drop, where the
-    // surviving transport would otherwise blackhole sends and keep the
-    // QUIC connection alive as a ghost presence.
-    let _ = teardown_tx.send(TeardownRequest { generation });
-
     // Notify audio task
     audio_task.send(AudioCommand::ConnectionClosed);
 
@@ -2493,6 +2702,19 @@ async fn run_receiver_task(
             per_room_permissions: HashMap::new(),
         });
     }
+
+    // Hand the connection-task locals back for release: the connection
+    // task still holds the transport and file-transfer plugin for this
+    // connection and has no other way to learn the read side is gone.
+    // Harmless when the close was local (the request is idempotent /
+    // dropped as stale); essential on a server-side drop, where the
+    // surviving transport would otherwise blackhole sends and keep the
+    // QUIC connection alive as a ghost presence. Sent strictly AFTER the
+    // loss events above: the teardown handler may schedule an
+    // auto-reconnect and emit `ReconnectPending` on the same connection
+    // bus, which must apply after `ConnectionLost`, not be clobbered by
+    // it.
+    let _ = teardown_tx.send(TeardownRequest { generation });
 }
 
 /// Background task that accepts server-initiated bi-directional streams

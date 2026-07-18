@@ -326,6 +326,17 @@ impl RpcServer {
                         "state": "connection_lost",
                         "error": error
                     }),
+                    ConnectionState::Reconnecting {
+                        server_addr,
+                        attempt,
+                        error,
+                    } => serde_json::json!({
+                        "connected": false,
+                        "state": "reconnecting",
+                        "server_addr": server_addr,
+                        "attempt": attempt,
+                        "error": error
+                    }),
                     ConnectionState::CertificatePending { cert_info } => serde_json::json!({
                         "connected": false,
                         "state": "certificate_pending",

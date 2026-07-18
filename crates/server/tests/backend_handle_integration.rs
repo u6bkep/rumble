@@ -47,7 +47,8 @@ use tempfile::TempDir;
 /// Guard that kills the server process on drop and cleans up temp dirs.
 struct ServerGuard {
     child: Option<Child>,
-    _temp_dir: TempDir,
+    temp_dir: TempDir,
+    port: u16,
     pub cert_path: PathBuf,
 }
 
@@ -81,6 +82,42 @@ fn start_server(port: u16) -> ServerGuard {
     std::fs::create_dir_all(&cert_dir).expect("failed to create cert dir");
     std::fs::create_dir_all(&data_dir).expect("failed to create data dir");
 
+    let child = spawn_server_process(port, &cert_dir, &data_dir);
+
+    // Wait for certs to be generated
+    let cert_path = cert_dir.join("fullchain.pem");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !cert_path.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    ServerGuard {
+        child: Some(child),
+        temp_dir,
+        port,
+        cert_path,
+    }
+}
+
+/// Kill the guarded server process and start a fresh one on the same
+/// port, reusing the same cert/data directories — so the restarted
+/// instance presents the identical (persisted) self-signed certificate
+/// and registered-user state. Used by the auto-reconnect test to
+/// simulate a server crash + recovery.
+fn restart_server(mut guard: ServerGuard) -> ServerGuard {
+    if let Some(mut c) = guard.child.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    let cert_dir = guard.temp_dir.path().join("certs");
+    let data_dir = guard.temp_dir.path().join("data");
+    guard.child = Some(spawn_server_process(guard.port, &cert_dir, &data_dir));
+    guard
+}
+
+/// Spawn the server binary against the given dirs, piping its output to
+/// the test log. Shared by [`start_server`] and [`restart_server`].
+fn spawn_server_process(port: u16, cert_dir: &std::path::Path, data_dir: &std::path::Path) -> Child {
     let mut child = Command::new(env!("CARGO_BIN_EXE_server"))
         .env("RUST_LOG", "debug")
         .env("RUMBLE_NO_CONFIG", "1")
@@ -115,18 +152,7 @@ fn start_server(port: u16) -> ServerGuard {
         });
     }
 
-    // Wait for certs to be generated
-    let cert_path = cert_dir.join("fullchain.pem");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !cert_path.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-
-    ServerGuard {
-        child: Some(child),
-        _temp_dir: temp_dir,
-        cert_path,
-    }
+    child
 }
 
 /// Helper to create a BackendHandle with the specified certificate and a repaint counter.
@@ -330,6 +356,124 @@ fn test_backend_disconnect() {
     assert!(disconnected, "Backend should disconnect");
     assert!(handle.state().my_user_id.is_none());
     assert!(handle.state().rooms.is_empty());
+}
+
+/// Auto-reconnect: an unexpected connection loss (server process killed
+/// without a goodbye) must move the client into `Reconnecting` and, once
+/// the server is back on the same port with the same certificate,
+/// re-establish the session without any user action.
+///
+/// Loss detection depends on how fast QUIC notices the dead peer — worst
+/// case the 30s idle timeout — so the waits here are generous. The
+/// restarted instance reuses the cert/data dirs, so the pinned
+/// certificate still matches on reconnect.
+#[test]
+fn test_backend_auto_reconnects_after_server_restart() {
+    let port = next_test_port();
+    let server = start_server(port);
+    std::thread::sleep(Duration::from_millis(500));
+
+    let (handle, _repaint, public_key) = create_backend_with_repaint_and_cert(&server.cert_path);
+    send_connect(
+        &handle,
+        public_key,
+        format!("127.0.0.1:{}", port),
+        "reconnect-test".to_string(),
+        None,
+    );
+    assert!(
+        wait_for(&handle, Duration::from_secs(10), |s| s.connection.is_connected()),
+        "should connect initially"
+    );
+
+    // Kill the server abruptly and bring a fresh instance up on the same
+    // port and dirs. The client hears nothing at kill time; it discovers
+    // the loss via QUIC keep-alive/idle detection or its own liveness
+    // probe, then must enter the reconnect loop.
+    let server = restart_server(server);
+
+    assert!(
+        wait_for(&handle, Duration::from_secs(45), |s| !s.connection.is_connected()),
+        "client should notice the connection loss"
+    );
+    assert!(
+        wait_for(&handle, Duration::from_secs(10), |s| {
+            s.connection.is_reconnecting() || s.connection.is_connected()
+        }),
+        "an unexpected loss should engage the auto-reconnect loop"
+    );
+    assert!(
+        wait_for(&handle, Duration::from_secs(60), |s| s.connection.is_connected()),
+        "client should re-establish the session automatically"
+    );
+    // The restored session is functional: server state resynced and our
+    // user is present again.
+    assert!(
+        wait_for(&handle, Duration::from_secs(5), |s| {
+            s.my_user_id.is_some() && s.users.iter().any(|u| u.username == "reconnect-test")
+        }),
+        "reconnected session should carry a fresh server-state sync"
+    );
+
+    drop(server);
+}
+
+/// Every manual connect failure must land in `ConnectionLost` — the state
+/// the server-picker banner renders — never silently in `Disconnected`
+/// (the old timeout path), and it must NOT engage the auto-reconnect loop
+/// (auto-retry is reserved for losses of an established session).
+#[test]
+fn test_connect_failure_reports_connection_lost() {
+    let (handle, _audio, _repaint, public_key) = build_backend(None);
+
+    // Nothing listens on this port; the attempt fails fast (refused) or
+    // hits the 10s handshake timeout — either way it must surface as
+    // ConnectionLost.
+    send_connect(
+        &handle,
+        public_key,
+        "127.0.0.1:9".to_string(),
+        "failure-test".to_string(),
+        None,
+    );
+    assert!(
+        wait_for(&handle, Duration::from_secs(15), |s| {
+            matches!(s.connection, ConnectionState::ConnectionLost { .. })
+        }),
+        "a failed manual connect should end in ConnectionLost"
+    );
+
+    // A manual failure must not start auto-retrying: well past the first
+    // backoff interval the state is still ConnectionLost.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(
+        matches!(handle.state().connection, ConnectionState::ConnectionLost { .. }),
+        "manual connect failures must not auto-reconnect"
+    );
+}
+
+/// `CancelConnect` during (or immediately after) a doomed connect attempt
+/// must land the client back in `Disconnected`, whichever side of the
+/// failure the cancel races.
+#[test]
+fn test_cancel_connect_returns_to_disconnected() {
+    let (handle, _audio, _repaint, public_key) = build_backend(None);
+
+    send_connect(
+        &handle,
+        public_key,
+        "127.0.0.1:9".to_string(),
+        "cancel-test".to_string(),
+        None,
+    );
+    handle.send(BackendCommand::CancelConnect);
+
+    assert!(
+        wait_for(&handle, Duration::from_secs(15), |s| {
+            matches!(s.connection, ConnectionState::Disconnected)
+        }),
+        "cancelling a connect should settle in Disconnected"
+    );
 }
 
 #[test]
@@ -1444,7 +1588,8 @@ fn start_server_with_web(port: u16, web_port: u16, setup_token: &str) -> ServerG
 
     ServerGuard {
         child: Some(child),
-        _temp_dir: temp_dir,
+        temp_dir,
+        port,
         cert_path,
     }
 }

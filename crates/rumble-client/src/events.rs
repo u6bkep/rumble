@@ -449,6 +449,16 @@ pub enum ConnectionState {
     Connected { server_name: String, user_id: u64 },
     /// Connection was unexpectedly lost.
     ConnectionLost { error: String },
+    /// Connection was unexpectedly lost and the client is automatically
+    /// retrying the same server with exponential backoff. `attempt` is the
+    /// attempt that is scheduled or in flight (1-based); `error` is the most
+    /// recent loss/attempt failure. Cancelled via [`Command::CancelConnect`]
+    /// (→ `Disconnected`); superseded by any explicit `Command::Connect`.
+    Reconnecting {
+        server_addr: String,
+        attempt: u32,
+        error: String,
+    },
     /// Server presented a self-signed/untrusted certificate that needs user confirmation.
     CertificatePending {
         /// Information about the certificate awaiting confirmation.
@@ -477,6 +487,16 @@ impl serde::Serialize for ConnectionState {
                 map.serialize_entry("state", "connection_lost")?;
                 map.serialize_entry("error", error)?;
             }
+            ConnectionState::Reconnecting {
+                server_addr,
+                attempt,
+                error,
+            } => {
+                map.serialize_entry("state", "reconnecting")?;
+                map.serialize_entry("server_addr", server_addr)?;
+                map.serialize_entry("attempt", attempt)?;
+                map.serialize_entry("error", error)?;
+            }
             ConnectionState::CertificatePending { cert_info } => {
                 map.serialize_entry("state", "certificate_pending")?;
                 map.serialize_entry("server_name", &cert_info.server_name)?;
@@ -493,9 +513,18 @@ impl ConnectionState {
         matches!(self, ConnectionState::Connected { .. })
     }
 
-    /// Check if we are attempting to connect.
+    /// Check if we are attempting to connect (initial attempt or an
+    /// automatic reconnect).
     pub fn is_connecting(&self) -> bool {
-        matches!(self, ConnectionState::Connecting { .. })
+        matches!(
+            self,
+            ConnectionState::Connecting { .. } | ConnectionState::Reconnecting { .. }
+        )
+    }
+
+    /// Check if we are automatically retrying a lost connection.
+    pub fn is_reconnecting(&self) -> bool {
+        matches!(self, ConnectionState::Reconnecting { .. })
     }
 
     /// Get the user ID if connected.
@@ -1163,6 +1192,9 @@ pub enum Command {
     },
     /// Disconnect from the current server.
     Disconnect,
+    /// Cancel an in-flight connect attempt or an automatic reconnect
+    /// backoff loop and return to `Disconnected`. No-op while connected.
+    CancelConnect,
     /// Send a graceful disconnect to the server and terminate the
     /// connection task. Used during process shutdown so the server
     /// removes us from its state immediately instead of waiting for
@@ -1463,6 +1495,7 @@ impl std::fmt::Debug for Command {
                 .field("password", &password.is_some())
                 .finish(),
             Command::Disconnect => write!(f, "Disconnect"),
+            Command::CancelConnect => write!(f, "CancelConnect"),
             Command::Shutdown => write!(f, "Shutdown"),
             Command::AcceptCertificate => write!(f, "AcceptCertificate"),
             Command::RejectCertificate => write!(f, "RejectCertificate"),

@@ -585,6 +585,34 @@ fn apply_connection(
             s.my_session_id = None;
             s.registered_users.clear();
         }
+        ConnectionEvent::ReconnectPending {
+            server_addr,
+            attempt,
+            error,
+        } => {
+            // Inherit the loss error from the state the schedule is
+            // superseding when the event doesn't carry a fresher one
+            // (first schedule after ConnectionLost; later schedules
+            // carry the failed attempt's own error).
+            let error = error.unwrap_or_else(|| match &s.connection {
+                crate::events::ConnectionState::ConnectionLost { error } => error.clone(),
+                crate::events::ConnectionState::Reconnecting { error, .. } => error.clone(),
+                _ => String::new(),
+            });
+            s.connection = crate::events::ConnectionState::Reconnecting {
+                server_addr,
+                attempt,
+                error,
+            };
+            // Session identity was already cleared by the preceding
+            // ConnectionLost; re-clearing keeps this arm self-contained
+            // if a future path schedules a reconnect directly.
+            s.my_user_id = None;
+            s.my_room_id = None;
+            s.my_session_public_key = None;
+            s.my_session_id = None;
+            s.registered_users.clear();
+        }
         ConnectionEvent::Kicked { reason } => {
             s.kicked = Some(reason);
         }

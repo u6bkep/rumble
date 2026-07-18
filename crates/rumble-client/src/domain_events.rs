@@ -218,6 +218,20 @@ pub enum ConnectionEvent {
     /// server crash). Reconnect logic keys off this.
     ConnectionLost { error: String },
 
+    /// An automatic reconnect attempt has been scheduled (exponential
+    /// backoff) or is in flight. `attempt` is 1-based. `error` carries
+    /// the most recent attempt's failure; `None` on the first schedule
+    /// (the projection then inherits the error already recorded by the
+    /// preceding `ConnectionLost`). Emitted by the connection task; the
+    /// projection maps it to [`ConnectionState::Reconnecting`].
+    ///
+    /// [`ConnectionState::Reconnecting`]: crate::events::ConnectionState::Reconnecting
+    ReconnectPending {
+        server_addr: String,
+        attempt: u32,
+        error: Option<String>,
+    },
+
     /// Server kicked us off. Carries the reason for the disconnect
     /// dialog. Projection sets `state.kicked = Some(reason)`.
     Kicked { reason: String },
