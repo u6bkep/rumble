@@ -173,10 +173,18 @@ impl SfxSettings {
 /// Persistent voice activation mode. Mirrors `rumble_client::VoiceMode`
 /// but lives here so we don't leak a serde-Deserialize requirement onto
 /// the wire type.
+///
+/// Fresh installs default to `Continuous`: the default TX pipeline ships
+/// with an RNNoise voice gate enabled, so Continuous behaves like
+/// Discord-style voice activation out of the box — whereas PushToTalk with
+/// no seeded PTT binding (see `KeyboardSettings::default`) cannot transmit
+/// at all. Settings files saved before this field existed keep the old
+/// PushToTalk behavior via the field-level serde default on
+/// [`Settings::voice_mode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PersistentVoiceMode {
-    #[default]
     PushToTalk,
+    #[default]
     Continuous,
 }
 
@@ -469,7 +477,8 @@ pub struct Settings {
     /// auto-connect.
     pub auto_connect_addr: Option<String>,
     /// Hotkey bindings (PTT, mute, deafen) and the global-hotkey
-    /// enable flag. Defaults to PTT=Space.
+    /// enable flag. No bindings are seeded by default — users add rows
+    /// from the Shortcuts settings tab.
     pub keyboard: KeyboardSettings,
     /// Chat display preferences.
     pub chat: ChatSettings,
@@ -481,7 +490,13 @@ pub struct Settings {
     /// File-transfer preferences (auto-download rules, bandwidth caps,
     /// seed-after-download). Persisted alongside chat settings.
     pub file_transfer: FileTransferSettings,
-    /// Voice activation mode (PTT vs continuous).
+    /// Voice activation mode (PTT vs continuous). Fresh installs (no
+    /// settings file at all) default to Continuous — see
+    /// [`PersistentVoiceMode`]. The field-level default keeps *existing*
+    /// config files that predate this field on the old PushToTalk
+    /// behavior: an update must not silently hot-mic a user who never
+    /// chose voice activation.
+    #[serde(default = "voice_mode_compat_default")]
     pub voice_mode: PersistentVoiceMode,
     /// Last selected input device ID. `None` = system default.
     pub input_device_id: Option<String>,
@@ -492,6 +507,13 @@ pub struct Settings {
     /// on save so we don't silently delete unknown settings.
     #[serde(flatten)]
     _extra: HashMap<String, Value>,
+}
+
+/// Serde default for [`Settings::voice_mode`] when the field is missing
+/// from an existing file — the historical PushToTalk default, NOT
+/// `PersistentVoiceMode::default()`. See the field doc.
+fn voice_mode_compat_default() -> PersistentVoiceMode {
+    PersistentVoiceMode::PushToTalk
 }
 
 /// Write `contents` to `path` atomically via a sibling temp file.
@@ -729,7 +751,9 @@ mod tests {
                 s.audio.encoder_complexity = 5;
                 s.audio.fec_enabled = false;
                 s.audio.packet_loss_percent = 12;
-                s.voice_mode = PersistentVoiceMode::Continuous;
+                // Use the non-default variant so the round-trip is
+                // distinguishable from "field was dropped".
+                s.voice_mode = PersistentVoiceMode::PushToTalk;
                 s.input_device_id = Some("usb-mic".into());
                 s.output_device_id = Some("hdmi-out".into());
                 s.sfx.disabled_sounds.insert(SfxKind::UserJoin);
@@ -742,7 +766,7 @@ mod tests {
         assert_eq!(s.audio.encoder_complexity, 5);
         assert!(!s.audio.fec_enabled);
         assert_eq!(s.audio.packet_loss_percent, 12);
-        assert_eq!(s.voice_mode, PersistentVoiceMode::Continuous);
+        assert_eq!(s.voice_mode, PersistentVoiceMode::PushToTalk);
         assert_eq!(s.input_device_id.as_deref(), Some("usb-mic"));
         assert_eq!(s.output_device_id.as_deref(), Some("hdmi-out"));
         assert!(s.sfx.disabled_sounds.contains(&SfxKind::UserJoin));
@@ -750,6 +774,23 @@ mod tests {
         assert!(!s.sfx.disabled_sounds.contains(&SfxKind::Connect));
         assert!(s.sfx.is_kind_enabled(SfxKind::Connect));
         assert!(!s.sfx.is_kind_enabled(SfxKind::UserJoin));
+    }
+
+    #[test]
+    fn voice_mode_defaults_split_fresh_vs_legacy() {
+        // Fresh install (no settings file at all): Continuous, so a new
+        // user can transmit out of the box (default TX pipeline gates it).
+        assert_eq!(Settings::default().voice_mode, PersistentVoiceMode::Continuous);
+
+        // Existing config that predates the voice_mode field: stays on
+        // the historical PushToTalk default — an update must never
+        // silently hot-mic a user.
+        let legacy: Settings = serde_json::from_str("{}").expect("empty settings parse");
+        assert_eq!(legacy.voice_mode, PersistentVoiceMode::PushToTalk);
+
+        // And an explicit value is honored either way.
+        let explicit: Settings = serde_json::from_str(r#"{"voice_mode":"Continuous"}"#).expect("parse");
+        assert_eq!(explicit.voice_mode, PersistentVoiceMode::Continuous);
     }
 
     #[test]

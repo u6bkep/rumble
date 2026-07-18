@@ -96,6 +96,13 @@ pub struct RumbleApp<B: UiBackend = crate::backend::NativeUiBackend> {
     /// popover layer composed below the trigger; cleared by Escape,
     /// scrim click, or picking an option.
     voice_mode_menu_open: bool,
+    /// Mic-preview reconciliation state: `Some(device)` while a preview
+    /// has been requested from the backend (Settings → Devices open,
+    /// previewing that dropdown selection), `None` when stopped. Compared
+    /// against the desired state each frame in [`Self::sync_mic_preview`]
+    /// so open/close/tab-switch/device-change all converge on one
+    /// Start/StopMicPreview command pair.
+    mic_preview: Option<Option<String>>,
     /// Force the unlock prompt visible regardless of `needs_unlock()`.
     /// Set by `set_unlock_state_for_test` so `dump_bundles` can render
     /// the prompt against a fresh on-disk identity that isn't actually
@@ -371,6 +378,7 @@ impl<B: UiBackend> RumbleApp<B> {
             server_picker: ServerPickerState::default(),
             settings_state: SettingsState::default(),
             voice_mode_menu_open: false,
+            mic_preview: None,
             force_unlock_for_test: false,
             default_username: default_username(),
             selection: Selection::default(),
@@ -520,6 +528,10 @@ impl<B: UiBackend> App for RumbleApp<B> {
         self.poll_file_dialog();
         self.poll_save_as();
         self.poll_pick_download_dir();
+        // Reconcile the connection-independent mic preview with the
+        // settings dialog state (runs every frame, so any path that opens/
+        // closes the dialog or switches tab/device converges here).
+        self.sync_mic_preview();
         // Compute new messages once, shared by auto-download and sfx so both
         // operate on the same per-frame diff rather than diffing independently.
         let snapshot = self.backend.state();
@@ -1402,6 +1414,20 @@ impl<B: UiBackend> App for RumbleApp<B> {
             }
         }
 
+        // Audio-fault banner: retry the preferred device now.
+        if event.is_click_or_activate(KEY_FAULT_RETRY_INPUT) {
+            self.backend.send(Command::RetryAudioDevice {
+                kind: rumble_client::DeviceKind::Input,
+            });
+            return;
+        }
+        if event.is_click_or_activate(KEY_FAULT_RETRY_OUTPUT) {
+            self.backend.send(Command::RetryAudioDevice {
+                kind: rumble_client::DeviceKind::Output,
+            });
+            return;
+        }
+
         // Top toolbar.
         if event.is_click_or_activate("toolbar:mute") {
             let muted = self.backend.state().audio.self_muted;
@@ -1428,6 +1454,22 @@ impl<B: UiBackend> App for RumbleApp<B> {
                     };
                     if let Some(mode) = next {
                         self.backend.send(Command::SetVoiceMode { mode });
+                        // Persist the toolbar choice the same way the
+                        // Settings-apply path does — otherwise it silently
+                        // reverts on restart (startup re-applies the stored
+                        // mode).
+                        self.settings
+                            .modify(|s| s.voice_mode = rumble_desktop_shell::PersistentVoiceMode::from(&mode));
+                        // Honest dead-end warning: PTT with no bound key
+                        // cannot transmit at all (there is no seeded
+                        // default binding).
+                        if mode == VoiceMode::PushToTalk && !self.ptt_shortcut_plausible() {
+                            self.backend.send(Command::LocalMessage {
+                                text: "Push-to-talk selected, but no PTT key is bound — you won't be able to \
+                                       transmit. Add one in Settings → Shortcuts."
+                                    .to_string(),
+                            });
+                        }
                     }
                     self.voice_mode_menu_open = false;
                 }
@@ -2749,6 +2791,43 @@ impl<B: UiBackend> RumbleApp<B> {
         }
     }
 
+    /// Reconcile the backend's connection-independent mic preview with
+    /// the UI: while the Settings dialog is open on the Devices tab, the
+    /// backend should be previewing the *pending* dropdown-selected input
+    /// device (feeding the tab's level meter); otherwise no preview.
+    /// Diffing desired-vs-requested here (called every frame from
+    /// `before_build`) means every open/close/tab-switch/dropdown path
+    /// converges without each needing its own start/stop call.
+    fn sync_mic_preview(&mut self) {
+        let want: Option<Option<String>> =
+            if self.settings_state.open && matches!(self.settings_state.tab, Some(settings::SettingsTab::Devices)) {
+                self.settings_state.pending.as_ref().map(|p| p.input_device.clone())
+            } else {
+                None
+            };
+        if want != self.mic_preview {
+            match &want {
+                Some(device_id) => self.backend.send(Command::StartMicPreview {
+                    device_id: device_id.clone(),
+                }),
+                None => self.backend.send(Command::StopMicPreview),
+            }
+            self.mic_preview = want;
+        }
+    }
+
+    /// Whether any persisted push-to-talk shortcut row could plausibly
+    /// fire: on Wayland the portal owns key assignment so a row's
+    /// existence is the best signal available; elsewhere the row must
+    /// actually carry a binding. Used for the "PTT selected but unbound"
+    /// dead-end warnings.
+    fn ptt_shortcut_plausible(&self) -> bool {
+        let wayland = self.hotkeys.is_wayland();
+        self.settings.settings().keyboard.shortcuts.iter().any(|e| {
+            matches!(e.function, rumble_desktop_shell::HotkeyFunction::PushToTalk) && (e.binding.is_some() || wayland)
+        })
+    }
+
     /// Route a [`SettingsOutcome`] back into the App. Returns `true`
     /// when the outcome consumed the originating event, so the parent
     /// handler can short-circuit.
@@ -2801,6 +2880,10 @@ impl<B: UiBackend> RumbleApp<B> {
             }
             SettingsOutcome::RefreshDevices => {
                 self.backend.send(Command::RefreshAudioDevices);
+                true
+            }
+            SettingsOutcome::PlayOutputTest { device_id } => {
+                self.backend.send(Command::PlayOutputTestSound { device_id });
                 true
             }
             SettingsOutcome::ResetStats => {
@@ -3235,6 +3318,10 @@ static SVG_TB_DISCONNECT: LazyLock<SvgIcon> =
     LazyLock::new(|| SvgIcon::parse(include_str!("../assets/icons/disconnect.svg")).expect("disconnect.svg parses"));
 
 const KEY_TB_VOICE_MODE: &str = "toolbar:voice-mode";
+/// Retry buttons on the audio-fault banner. Re-attempt the preferred
+/// device via `Command::RetryAudioDevice`.
+const KEY_FAULT_RETRY_INPUT: &str = "fault:input:retry";
+const KEY_FAULT_RETRY_OUTPUT: &str = "fault:output:retry";
 
 fn top_toolbar(state: &State, in_flight_uploads: usize, in_flight_downloads: usize) -> El {
     let connected = matches!(state.connection, ConnectionState::Connected { .. });
@@ -3341,10 +3428,14 @@ fn fault_banner(state: &State) -> Option<El> {
             badge(format!("Microphone error: {}", fault.message)).destructive()
         };
         badges.push(
-            row([icon(IconName::AlertCircle).icon_size(tokens::ICON_SM), b])
-                .key("fault:input")
-                .gap(tokens::SPACE_1)
-                .align(Align::Center),
+            row([
+                icon(IconName::AlertCircle).icon_size(tokens::ICON_SM),
+                b,
+                button("Retry").key(KEY_FAULT_RETRY_INPUT).secondary().small(),
+            ])
+            .key("fault:input")
+            .gap(tokens::SPACE_1)
+            .align(Align::Center),
         );
     }
 
@@ -3355,10 +3446,14 @@ fn fault_banner(state: &State) -> Option<El> {
             badge(format!("Speaker error: {}", fault.message)).destructive()
         };
         badges.push(
-            row([icon(IconName::AlertCircle).icon_size(tokens::ICON_SM), b])
-                .key("fault:output")
-                .gap(tokens::SPACE_1)
-                .align(Align::Center),
+            row([
+                icon(IconName::AlertCircle).icon_size(tokens::ICON_SM),
+                b,
+                button("Retry").key(KEY_FAULT_RETRY_OUTPUT).secondary().small(),
+            ])
+            .key("fault:output")
+            .gap(tokens::SPACE_1)
+            .align(Align::Center),
         );
     }
 
