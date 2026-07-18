@@ -34,6 +34,8 @@
 use damascene_core::prelude::*;
 
 use rumble_client::{Command, State};
+
+use crate::pending::PendingCommands;
 use rumble_protocol::{Group, ROOT_ROOM_UUID, RoomAclEntry, permissions::Permissions};
 use uuid::Uuid;
 
@@ -268,6 +270,13 @@ pub struct RoomAclModalState {
     /// `+ add group rule` popover state, holds the current filter
     /// string. `None` when the popover is closed.
     pub add_rule_query: Option<String>,
+    /// Inline error from the last failed/timed-out save. Shown in the
+    /// footer; persists until the next save attempt.
+    pub save_error: Option<String>,
+    /// In-flight save; `Some` between Save and the server's result(s)
+    /// (or timeout). Polled by the App each frame — the modal stays
+    /// open until every fired command succeeds.
+    pub pending: Option<PendingCommands>,
     /// Optimistic-concurrency token: [`rumble_protocol::room_acl_version`]
     /// of the `(inherit_acl, acls)` snapshot this modal copied at open.
     /// Echoed in `Command::SetRoomAcl` so the server rejects the save if
@@ -330,6 +339,8 @@ impl RoomAclModalState {
             expanded_entry: None,
             inherited_open: true,
             add_rule_query: None,
+            save_error: None,
+            pending: None,
             base_version,
         })
     }
@@ -459,8 +470,14 @@ impl RoomAclLayers {
 }
 
 pub fn render(state: &RoomAclModalState, app_state: &State, selection: &Selection) -> RoomAclLayers {
+    let mut modal = render_modal(state, app_state, selection);
+    if state.pending.is_some() {
+        // Keep frames coming while a save is in flight so the ~5s
+        // timeout can fire without user input.
+        modal = modal.redraw_within(crate::pending::PENDING_REDRAW);
+    }
     RoomAclLayers {
-        modal: Some(render_modal(state, app_state, selection)),
+        modal: Some(modal),
         popover: state
             .add_rule_query
             .as_ref()
@@ -472,7 +489,7 @@ fn render_modal(state: &RoomAclModalState, app_state: &State, selection: &Select
     let header = render_header(state);
     let name_field = render_name_field(state, selection);
     let desc_field = render_description_field(state, selection);
-    let footer = render_footer();
+    let footer = render_footer(state);
 
     // Name + description are always present; the ACL editor only appears when
     // the user holds WRITE. A MODIFY_ROOM-only user sees just the rename +
@@ -948,7 +965,7 @@ fn render_perm_row(idx: usize, perm: Permissions, label: &str, description: &str
 
 // ---- Footer --------------------------------------------------------
 
-fn render_footer() -> El {
+fn render_footer(state: &RoomAclModalState) -> El {
     let tip = row([
         mono("tip").font_size(tokens::TEXT_XS.size),
         // Ellipsis so the tip yields to the buttons when the dialog
@@ -964,13 +981,36 @@ fn render_footer() -> El {
     .align(Align::Center)
     .width(Size::Fill(1.0));
 
-    row([
-        tip,
-        button("Cancel").key(KEY_CANCEL),
-        button("Save changes").key(KEY_SAVE).primary(),
+    let save = if state.pending.is_some() {
+        button("Saving…").key(KEY_SAVE).disabled()
+    } else {
+        button("Save changes").key(KEY_SAVE).primary()
+    };
+    let buttons = row([tip, button("Cancel").key(KEY_CANCEL), save])
+        .gap(tokens::SPACE_2)
+        .align(Align::Center)
+        .width(Size::Fill(1.0));
+
+    let Some(err) = &state.save_error else {
+        return buttons;
+    };
+    column([
+        row([
+            icon(IconName::AlertCircle)
+                .icon_size(tokens::ICON_SM)
+                .text_color(tokens::DESTRUCTIVE),
+            paragraph(err.clone())
+                .text_color(tokens::DESTRUCTIVE)
+                .font_size(tokens::TEXT_XS.size)
+                .selectable()
+                .width(Size::Fill(1.0)),
+        ])
+        .gap(tokens::SPACE_2)
+        .align(Align::Center)
+        .width(Size::Fill(1.0)),
+        buttons,
     ])
     .gap(tokens::SPACE_2)
-    .align(Align::Center)
     .width(Size::Fill(1.0))
 }
 
@@ -1031,8 +1071,9 @@ pub fn handle_event(
         return RoomAclOutcome::Close;
     }
 
-    // Save.
-    if event.is_click_or_activate(KEY_SAVE) {
+    // Save. Ignored while a previous save is still in flight — the
+    // result (or timeout) re-enables the button.
+    if event.is_click_or_activate(KEY_SAVE) && state.pending.is_none() {
         return RoomAclOutcome::Save(state.to_commands());
     }
 
@@ -1223,6 +1264,8 @@ mod tests {
             expanded_entry: Some(0),
             inherited_open: false,
             add_rule_query: None,
+            save_error: None,
+            pending: None,
             base_version: 0,
         }
     }

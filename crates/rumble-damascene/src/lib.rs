@@ -24,6 +24,7 @@ pub mod model;
 pub mod moderation;
 pub mod move_room;
 pub mod password_input;
+pub mod pending;
 pub mod pipeline_ui;
 pub mod room_acl;
 pub mod room_tree;

@@ -136,6 +136,7 @@ fn make_chat(seq: u32, sender: &str) -> ChatMessage {
         kind: ChatMessageKind::Room,
         attachment: None,
         visibility: ChatMessageVisibility::Normal,
+        delivery_failed: false,
     }
 }
 

@@ -371,7 +371,12 @@ fn apply_chat(
             }
             Arc::make_mut(&mut s.chat_messages).push(msg);
         }
-        ChatEvent::SystemNotice { text } => {
+        ev @ (ChatEvent::SystemNotice { .. } | ChatEvent::ErrorNotice { .. }) => {
+            let (text, visibility) = match ev {
+                ChatEvent::SystemNotice { text } => (text, crate::events::ChatMessageVisibility::System),
+                ChatEvent::ErrorNotice { text } => (text, crate::events::ChatMessageVisibility::SystemError),
+                _ => unreachable!(),
+            };
             let msg = crate::events::ChatMessage {
                 id: uuid::Uuid::new_v4().into_bytes(),
                 sender: String::new(),
@@ -380,10 +385,23 @@ fn apply_chat(
                 timestamp: std::time::SystemTime::now(),
                 kind: Default::default(),
                 attachment: None,
-                visibility: crate::events::ChatMessageVisibility::System,
+                visibility,
+                delivery_failed: false,
             };
             chat_ids.insert(msg.id);
             Arc::make_mut(&mut s.chat_messages).push(msg);
+        }
+        ChatEvent::DeliveryChanged { id, failed } => {
+            let log = Arc::make_mut(&mut s.chat_messages);
+            if let Some(msg) = log.iter_mut().find(|m| m.id == id)
+                && msg.delivery_failed != failed
+            {
+                msg.delivery_failed = failed;
+                // In-place mutation breaks the "same epoch ⇒ pure
+                // append" contract, so bump the epoch to force
+                // consumers' caches to rebuild.
+                s.chat_epoch += 1;
+            }
         }
         ChatEvent::SenderDraftInserted { msg } | ChatEvent::SenderMirrorInserted { msg } => {
             // Draft and Mirror twins share an id intentionally
@@ -518,6 +536,26 @@ fn apply_voice(state: &Arc<RwLock<State>>, ev: VoiceEvent, repaint: &Arc<dyn Fn(
     repaint();
 }
 
+/// Append a command outcome to `state.command_results`, assigning the
+/// next monotonic sequence number and trimming the window.
+fn push_command_result(s: &mut State, command: Option<String>, success: bool, message: String) {
+    /// Bounded history: enough for any realistic set of concurrently
+    /// in-flight commands; UI watchers only scan entries newer than
+    /// their armed seq anyway.
+    const CAP: usize = 64;
+    s.command_result_seq += 1;
+    s.command_results.push(crate::events::CommandOutcome {
+        seq: s.command_result_seq,
+        command,
+        success,
+        message,
+    });
+    if s.command_results.len() > CAP {
+        let excess = s.command_results.len() - CAP;
+        s.command_results.drain(..excess);
+    }
+}
+
 fn apply_connection(
     state: &Arc<RwLock<State>>,
     ev: ConnectionEvent,
@@ -532,6 +570,10 @@ fn apply_connection(
     match ev {
         ConnectionEvent::ConnectStarted { server_addr } => {
             s.connection = crate::events::ConnectionState::Connecting { server_addr };
+            // Command outcomes are session-scoped; the seq counter stays
+            // monotonic so pending watchers armed pre-connect can't
+            // mismatch against a fresh session's results.
+            s.command_results.clear();
             // A new connection attempt starts a fresh chat log. Messages
             // from the previous server must not interleave with the new
             // one's — in particular file-offer cards, whose share ids are
@@ -585,14 +627,21 @@ fn apply_connection(
             s.my_session_id = None;
             s.registered_users.clear();
         }
-        ConnectionEvent::Kicked { reason } => {
-            s.kicked = Some(reason);
+        ConnectionEvent::Kicked { actor, message } => {
+            s.kicked = Some(crate::events::KickedInfo { actor, message });
         }
         ConnectionEvent::PermissionDenied { message } => {
-            // No `State` mutation: the user-facing surface is the
-            // `BackendEvent::Toast` the receiver task emits alongside this
-            // event. The variant stays on the bus for typed subscribers.
-            let _ = message;
+            // The wire payload carries no command name — record it with
+            // `command: None`; a UI surface with a single in-flight
+            // command attributes it to that command.
+            push_command_result(&mut s, None, false, message);
+        }
+        ConnectionEvent::CommandFinished {
+            command,
+            success,
+            message,
+        } => {
+            push_command_result(&mut s, Some(command), success, message);
         }
         ConnectionEvent::ElevatedChanged { .. } => {
             // The is_elevated bit lives on the matching `User` entry,

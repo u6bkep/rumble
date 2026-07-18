@@ -140,6 +140,19 @@ pub fn relay_payload(msg: &ChatMessage) -> Option<RelayFileSharePayload> {
     rumble_desktop::decode_relay_payload(&att.payload)
 }
 
+/// Route for the "Not delivered — click to retry" affordance under a
+/// failed outgoing message. The payload is the message key (u128 LE of
+/// the 16-byte id).
+pub fn retry_key(msg_key: u128) -> String {
+    format!("chat:retry:{msg_key}")
+}
+
+/// Inverse of [`retry_key`] — returns the message id bytes.
+pub fn parse_retry_key(key: &str) -> Option<[u8; 16]> {
+    let raw: u128 = key.strip_prefix("chat:retry:")?.parse().ok()?;
+    Some(raw.to_le_bytes())
+}
+
 pub fn download_key(transfer_id: &str) -> String {
     format!("chat:download:{transfer_id}")
 }
@@ -435,6 +448,12 @@ struct ChatRow {
     msg_key: u128,
     is_own: bool,
     is_system: bool,
+    /// Error-styled system notice (failed commands, permission
+    /// denials) — destructive color + icon instead of muted italic.
+    is_error: bool,
+    /// Our own outgoing message whose send failed — renders the
+    /// "Not delivered — click to retry" affordance.
+    delivery_failed: bool,
     attachment: Option<RowAttachment>,
 }
 
@@ -484,6 +503,8 @@ impl ChatRow {
             msg_key: u128::from_le_bytes(msg.id),
             is_own,
             is_system,
+            is_error: msg.visibility.is_error(),
+            delivery_failed: msg.delivery_failed,
             attachment: msg.attachment.as_ref().map(RowAttachment::from_attachment),
         }
     }
@@ -501,6 +522,28 @@ fn render_chat_row(
     } else {
         String::new()
     };
+
+    // Error notices: a persistent, copyable error row — destructive
+    // color + icon (never a toast; failures must leave a record where
+    // the user reads chat). The `:sys` key keeps the right-click copy
+    // menu working like any other message.
+    if entry.is_error && attachment.is_none() {
+        return row([
+            icon(IconName::AlertCircle)
+                .icon_size(tokens::ICON_SM)
+                .text_color(tokens::DESTRUCTIVE),
+            paragraph(format!("{prefix}{}", entry.text))
+                .font_size(tokens::TEXT_XS.size)
+                .text_color(tokens::DESTRUCTIVE)
+                .selectable()
+                .key(format!("chat:msg:{msg_key}:sys"))
+                .width(Size::Fill(1.0)),
+        ])
+        .key(msg_menu::msg_row_key(msg_key))
+        .gap(tokens::SPACE_2)
+        .align(Align::Start)
+        .width(Size::Fill(1.0));
+    }
 
     // System notices with no attachment: plain italic system text.
     if entry.is_system && attachment.is_none() {
@@ -546,6 +589,25 @@ fn render_chat_row(
     let mut parts: Vec<El> = vec![header, body];
     if let Some(att) = attachment {
         parts.push(att);
+    }
+    if entry.delivery_failed {
+        // The echo must not lie: the send failed, so mark it clearly
+        // and offer a click-to-retry. Persists until a retry succeeds.
+        parts.push(
+            row([
+                icon(IconName::AlertCircle)
+                    .icon_size(tokens::ICON_SM)
+                    .text_color(tokens::DESTRUCTIVE),
+                text("Not delivered — click to retry")
+                    .font_size(tokens::TEXT_XS.size)
+                    .text_color(tokens::DESTRUCTIVE),
+            ])
+            .key(retry_key(entry.msg_key))
+            .gap(tokens::SPACE_1)
+            .align(Align::Center)
+            .cursor(Cursor::Pointer)
+            .focusable(),
+        );
     }
     let content = column(parts).gap(tokens::SPACE_1).width(Size::Fill(1.0));
 

@@ -268,6 +268,19 @@ pub struct RumbleApp<B: UiBackend = crate::backend::NativeUiBackend> {
     /// prompt, voice-mode dropdown) is reset before it can act on stale ids
     /// from the old server session.
     prev_was_connected: bool,
+
+    /// True once the user dismissed the kicked/banned notice card on
+    /// the server picker. `state.kicked` persists until the next
+    /// connect, so dismissal is UI-local; reset when a connection
+    /// lands (a later kick is news again).
+    kicked_dismissed: bool,
+
+    /// High-water mark over `State::command_result_seq` for the admin
+    /// tab's failure watcher: results newer than this are scanned each
+    /// frame and failed admin commands (group / membership edits, which
+    /// fire with no pending round-trip) land as the Admin tab's inline
+    /// error banner.
+    admin_results_seen: u64,
 }
 
 impl<B: UiBackend> RumbleApp<B> {
@@ -409,6 +422,8 @@ impl<B: UiBackend> RumbleApp<B> {
             pending_link_opens: Vec::new(),
             pending_cancel_confirm: HashMap::new(),
             prev_was_connected: false,
+            kicked_dismissed: false,
+            admin_results_seen: 0,
         }
     }
 }
@@ -556,8 +571,14 @@ impl<B: UiBackend> App for RumbleApp<B> {
             // session that obsoleted them.
             self.server_picker.row_menu = None;
             self.server_picker.pending_remove = None;
+            // A fresh session means a future kick is news again.
+            self.kicked_dismissed = false;
         }
         self.prev_was_connected = now_connected;
+
+        // Resolve in-flight modal submits (and watch for failed admin
+        // commands) against the command-result stream.
+        self.poll_pending_commands(&snapshot);
 
         // True only on the frame that absorbs the initial backlog — used to
         // scroll the freshly-loaded history to the bottom without treating
@@ -698,7 +719,8 @@ impl<B: UiBackend> App for RumbleApp<B> {
                 )
                 .width(Size::Fill(self.chat_weights[0])),
                 resize_handle(CHAT_SIDEBAR_HANDLE, Axis::Row),
-                center_area(&state, &shell.recent_servers, &self.room_tree).width(Size::Fill(self.chat_weights[1])),
+                center_area(&state, &shell.recent_servers, &self.room_tree, self.kicked_dismissed)
+                    .width(Size::Fill(self.chat_weights[1])),
             ])
             .width(Size::Fill(1.0))
             .height(Size::Fill(1.0))
@@ -1055,8 +1077,15 @@ impl<B: UiBackend> App for RumbleApp<B> {
                     return;
                 }
                 ElevateOutcome::Submit { password } => {
+                    // Keep the modal open with the submit in flight —
+                    // a wrong sudo password must show up right here,
+                    // not vanish behind an optimistically-closed dialog.
+                    let snapshot = self.backend.state();
+                    if let Some(es) = self.elevate.as_mut() {
+                        es.error = None;
+                        es.pending = Some(crate::pending::PendingCommands::single(&snapshot, "Elevate"));
+                    }
                     self.backend.send(Command::Elevate { password });
-                    self.elevate = None;
                     return;
                 }
             }
@@ -1077,8 +1106,15 @@ impl<B: UiBackend> App for RumbleApp<B> {
                     return;
                 }
                 ModerationOutcome::Submit(cmd) => {
+                    // Keep the modal open until the server confirms the
+                    // kick/ban — a rejection shows inline instead of
+                    // disappearing behind a closed dialog.
+                    let snapshot = self.backend.state();
+                    if let Some(m) = self.kick_ban.as_mut() {
+                        m.error = None;
+                        m.pending = Some(crate::pending::PendingCommands::single(&snapshot, m.wire_name()));
+                    }
                     self.backend.send(cmd);
-                    self.kick_ban = None;
                     return;
                 }
             }
@@ -1131,10 +1167,23 @@ impl<B: UiBackend> App for RumbleApp<B> {
                     return;
                 }
                 room_acl::RoomAclOutcome::Save(cmds) => {
+                    if cmds.is_empty() {
+                        // Nothing changed — plain close.
+                        self.room_acl_modal = None;
+                        return;
+                    }
+                    // Keep the modal open until every fired command
+                    // (rename / description / ACL) succeeds; a failure
+                    // shows inline in the footer.
+                    let snapshot = self.backend.state();
+                    let expect: Vec<&'static str> = cmds.iter().filter_map(crate::pending::wire_name).collect();
+                    if let Some(m) = self.room_acl_modal.as_mut() {
+                        m.save_error = None;
+                        m.pending = Some(crate::pending::PendingCommands::new(&snapshot, expect));
+                    }
                     for cmd in cmds {
                         self.backend.send(cmd);
                     }
-                    self.room_acl_modal = None;
                     return;
                 }
             }
@@ -1252,6 +1301,19 @@ impl<B: UiBackend> App for RumbleApp<B> {
         }
         if event.is_click_or_activate(chat::KEY_SYNC_HISTORY) {
             self.backend.send(Command::RequestChatHistory);
+            return;
+        }
+        // "Not delivered — click to retry" on a failed outgoing message.
+        if matches!(event.kind, UiEventKind::Click | UiEventKind::Activate)
+            && let Some(route) = event.route()
+            && let Some(message_id) = chat::parse_retry_key(route)
+        {
+            self.backend.send(Command::RetryMessage { message_id });
+            return;
+        }
+        // Kicked/banned notice card on the server picker.
+        if event.is_click_or_activate(server_picker::KEY_KICKED_DISMISS) {
+            self.kicked_dismissed = true;
             return;
         }
         // File card right-click → open context menu.
@@ -2565,6 +2627,132 @@ impl<B: UiBackend> RumbleApp<B> {
     /// into [`ToastSpec`]s buffered in `pending_toasts`. The damascene
     /// runtime picks these up via [`App::drain_toasts`] and synthesizes
     /// the toast overlay layer automatically.
+    /// Per-frame resolution of in-flight modal submits against
+    /// `State::command_results` (see [`crate::pending`]): success
+    /// closes the modal, failure/timeout shows the error inline and
+    /// re-enables submit. Also feeds the Admin tab's inline error
+    /// banner from failed admin commands (those fire immediately, with
+    /// no pending round-trip to attach to).
+    fn poll_pending_commands(&mut self, snapshot: &State) {
+        use crate::pending::PendingPoll;
+
+        // Whether any modal submit is in flight *before* the polls below
+        // resolve them — a `PermissionDenied` record (no command name on
+        // the wire) belongs to that modal, not the admin watcher at the
+        // bottom of this fn.
+        let modal_pending_at_entry = self.elevate.as_ref().is_some_and(|e| e.pending.is_some())
+            || self.kick_ban.as_ref().is_some_and(|m| m.pending.is_some())
+            || self.room_acl_modal.as_ref().is_some_and(|m| m.pending.is_some())
+            || self
+                .room_tree
+                .move_to_modal
+                .as_ref()
+                .is_some_and(|m| m.pending.is_some());
+
+        // Elevate modal ("Elevate").
+        let poll = self
+            .elevate
+            .as_mut()
+            .and_then(|es| es.pending.as_mut())
+            .map(|p| p.poll(snapshot));
+        match poll {
+            Some(PendingPoll::Success) => self.elevate = None,
+            Some(PendingPoll::Failed(msg)) => {
+                if let Some(es) = self.elevate.as_mut() {
+                    es.error = Some(msg);
+                    es.pending = None;
+                }
+            }
+            _ => {}
+        }
+
+        // Kick / ban modal ("KickUser" / "BanUser").
+        let poll = self
+            .kick_ban
+            .as_mut()
+            .and_then(|m| m.pending.as_mut())
+            .map(|p| p.poll(snapshot));
+        match poll {
+            Some(PendingPoll::Success) => self.kick_ban = None,
+            Some(PendingPoll::Failed(msg)) => {
+                if let Some(m) = self.kick_ban.as_mut() {
+                    m.error = Some(msg);
+                    m.pending = None;
+                }
+            }
+            _ => {}
+        }
+
+        // Room editor modal (rename / description / ACL save).
+        let poll = self
+            .room_acl_modal
+            .as_mut()
+            .and_then(|m| m.pending.as_mut())
+            .map(|p| p.poll(snapshot));
+        match poll {
+            Some(PendingPoll::Success) => self.room_acl_modal = None,
+            Some(PendingPoll::Failed(msg)) => {
+                if let Some(m) = self.room_acl_modal.as_mut() {
+                    m.save_error = Some(msg);
+                    m.pending = None;
+                }
+            }
+            _ => {}
+        }
+
+        // Move-to picker ("MoveRoom").
+        let poll = self
+            .room_tree
+            .move_to_modal
+            .as_mut()
+            .and_then(|m| m.pending.as_mut())
+            .map(|p| p.poll(snapshot));
+        match poll {
+            Some(PendingPoll::Success) => self.room_tree.move_to_modal = None,
+            Some(PendingPoll::Failed(msg)) => {
+                if let Some(m) = self.room_tree.move_to_modal.as_mut() {
+                    m.error = Some(msg);
+                    m.pending = None;
+                }
+            }
+            _ => {}
+        }
+
+        // Admin tab failure watcher: group / membership edits dispatch
+        // immediately (no modal round-trip), so their failures land as
+        // a persistent inline banner at the top of the Admin tab.
+        const ADMIN_COMMANDS: &[&str] = &[
+            "CreateGroup",
+            "DeleteGroup",
+            "ModifyGroup",
+            "ToggleGroupPermission",
+            "SetUserGroup",
+            "SetRegisteredUserGroup",
+            "RegisterUser",
+            "UnregisterUser",
+        ];
+        // Permission denials carry no command name — attribute them to
+        // the Admin tab only when it's the surface the user is acting
+        // from (settings open on the Admin tab) and no modal submit was
+        // in flight to claim them first.
+        let admin_tab_active =
+            self.settings_state.open && self.settings_state.tab == Some(settings::SettingsTab::Admin);
+        for rec in snapshot
+            .command_results
+            .iter()
+            .filter(|r| r.seq > self.admin_results_seen && !r.success)
+        {
+            let ours = match rec.command.as_deref() {
+                Some(c) => ADMIN_COMMANDS.contains(&c),
+                None => admin_tab_active && !modal_pending_at_entry,
+            };
+            if ours {
+                self.settings_state.admin.last_error = Some(rec.message.clone());
+            }
+        }
+        self.admin_results_seen = self.admin_results_seen.max(snapshot.command_result_seq);
+    }
+
     fn drain_backend_events(&mut self) {
         use damascene_core::toast::ToastLevel;
         use rumble_client::NotificationLevel;
@@ -3433,11 +3621,20 @@ fn voice_mode_menu(current: VoiceMode) -> El {
     )
 }
 
-fn center_area(state: &State, recent_servers: &[RecentServer], room_tree: &RoomTreeState) -> El {
+fn center_area(
+    state: &State,
+    recent_servers: &[RecentServer],
+    room_tree: &RoomTreeState,
+    kicked_dismissed: bool,
+) -> El {
     if matches!(state.connection, ConnectionState::Connected { .. }) {
         room_tree::render(room_tree, state)
     } else {
-        server_picker::render_center(state, recent_servers)
+        // Kicked/banned notice: persistent until dismissed — the
+        // generic "Connection lost" badge alone would hide the fact
+        // (and reason) that a moderator removed us.
+        let kicked = if kicked_dismissed { None } else { state.kicked.as_ref() };
+        server_picker::render_center(state, recent_servers, kicked)
     }
 }
 
@@ -3537,6 +3734,7 @@ mod tests {
             kind: ChatMessageKind::default(),
             attachment: None,
             visibility: ChatMessageVisibility::Normal,
+            delivery_failed: false,
         }
     }
 

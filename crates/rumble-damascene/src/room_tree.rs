@@ -1129,7 +1129,11 @@ fn handle_move_to_modal_event(
             Some(RoomTreeOutcome::Handled)
         }
         move_room::MoveToOutcome::Move(cmd) => {
-            state.move_to_modal = None;
+            // Keep the modal open with the submit in flight: the App
+            // polls `pending` each frame and closes on success / shows
+            // the server's error inline on failure.
+            modal.error = None;
+            modal.pending = Some(crate::pending::PendingCommands::single(app_state, "MoveRoom"));
             Some(RoomTreeOutcome::one(cmd))
         }
     }

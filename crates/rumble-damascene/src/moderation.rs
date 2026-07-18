@@ -4,7 +4,9 @@
 //! `KICK` / `BAN` permissions). Collects an optional reason and — for bans —
 //! a duration, then dispatches `Command::KickUser` / `Command::BanUser`. Both
 //! target a live session id, so this only appears for connected remote users.
-//! The server replies with a `CommandResult` surfaced as a local chat notice.
+//! The modal stays open until the server's `CommandResult` lands: on
+//! failure the error shows inline and Confirm re-enables; on success the
+//! App closes the modal (see [`crate::pending`]).
 //!
 //! Unban is not handled here — a ban is membership in the standard `banned`
 //! group, lifted from the Admin tab's group editor (see `admin.rs`).
@@ -12,6 +14,8 @@
 use damascene_core::prelude::*;
 
 use rumble_client::Command;
+
+use crate::pending::PendingCommands;
 
 /// Which action the modal is collecting input for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +83,11 @@ pub struct KickBanModal {
     pub reason: String,
     /// Only meaningful for [`ModerationKind::Ban`].
     pub duration: BanDuration,
+    /// Inline error from the last failed/timed-out submit.
+    pub error: Option<String>,
+    /// In-flight submit; `Some` between Confirm and the server's
+    /// result (or timeout). Polled by the App each frame.
+    pub pending: Option<PendingCommands>,
 }
 
 impl KickBanModal {
@@ -89,6 +98,8 @@ impl KickBanModal {
             kind: ModerationKind::Kick,
             reason: String::new(),
             duration: BanDuration::default(),
+            error: None,
+            pending: None,
         }
     }
 
@@ -99,6 +110,16 @@ impl KickBanModal {
             kind: ModerationKind::Ban,
             reason: String::new(),
             duration: BanDuration::default(),
+            error: None,
+            pending: None,
+        }
+    }
+
+    /// Server-side command name the submit correlates with.
+    pub fn wire_name(&self) -> &'static str {
+        match self.kind {
+            ModerationKind::Kick => "KickUser",
+            ModerationKind::Ban => "BanUser",
         }
     }
 
@@ -184,23 +205,40 @@ pub fn render(state: &KickBanModal, selection: &Selection) -> El {
         );
     }
 
+    if let Some(err) = &state.error {
+        body.push(form_message(err.clone()));
+    }
+
+    let pending = state.pending.is_some();
+    let confirm = if pending {
+        let progress = match state.kind {
+            ModerationKind::Kick => "Kicking…",
+            ModerationKind::Ban => "Banning…",
+        };
+        button(progress).key(KEY_CONFIRM).disabled()
+    } else {
+        button(verb).key(KEY_CONFIRM).destructive()
+    };
     body.push(
-        row([
-            button("Cancel").key(KEY_CANCEL),
-            spacer(),
-            button(verb).key(KEY_CONFIRM).destructive(),
-        ])
-        .gap(tokens::SPACE_2)
-        .width(Size::Fill(1.0))
-        .align(Align::Center),
+        row([button("Cancel").key(KEY_CANCEL), spacer(), confirm])
+            .gap(tokens::SPACE_2)
+            .width(Size::Fill(1.0))
+            .align(Align::Center),
     );
 
     // Built explicitly (rather than `modal()`) so the panel is wide enough for
     // the four duration tabs — the 420px default clips "Permanent".
-    overlay([
+    let el = overlay([
         scrim(KEY_DISMISS),
         modal_panel(title, body).width(Size::Fixed(480.0)).block_pointer(),
-    ])
+    ]);
+    if pending {
+        // Keep frames coming while waiting so the ~5s timeout can fire
+        // without user input.
+        el.redraw_within(crate::pending::PENDING_REDRAW)
+    } else {
+        el
+    }
 }
 
 pub fn handle_event(state: &mut KickBanModal, event: &UiEvent, selection: &mut Selection) -> ModerationOutcome {
@@ -227,7 +265,7 @@ pub fn handle_event(state: &mut KickBanModal, event: &UiEvent, selection: &mut S
         return ModerationOutcome::Handled;
     }
 
-    if event.is_click_or_activate(KEY_CONFIRM) {
+    if event.is_click_or_activate(KEY_CONFIRM) && state.pending.is_none() {
         return ModerationOutcome::Submit(state.command());
     }
 

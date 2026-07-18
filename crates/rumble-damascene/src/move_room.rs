@@ -18,6 +18,8 @@
 
 use damascene_core::prelude::*;
 use rumble_client::{Command, ROOT_ROOM_UUID, State};
+
+use crate::pending::PendingCommands;
 use rumble_protocol::permissions::Permissions;
 use uuid::Uuid;
 
@@ -34,6 +36,12 @@ pub struct MoveToState {
     pub room_name: String,
     /// Destination row the user has highlighted; `None` until a pick.
     pub selected: Option<Uuid>,
+    /// Inline error from the last failed/timed-out move.
+    pub error: Option<String>,
+    /// In-flight `MoveRoom` submit; `Some` between Confirm and the
+    /// server's result (or timeout). Polled by the App each frame —
+    /// the modal stays open until the move succeeds.
+    pub pending: Option<PendingCommands>,
 }
 
 impl MoveToState {
@@ -50,6 +58,8 @@ impl MoveToState {
             room_id,
             room_name: node.name.clone(),
             selected: None,
+            error: None,
+            pending: None,
         })
     }
 }
@@ -226,22 +236,49 @@ pub fn render(state: &MoveToState, app_state: &State) -> El {
             .height(Size::Fixed(240.0))
     };
 
-    let body: Vec<El> = vec![
+    let mut body: Vec<El> = vec![
         paragraph("Pick the new parent room. Moving to \"Root\" places it at the top level.")
             .muted()
             .font_size(tokens::TEXT_XS.size),
         list.stroke(tokens::BORDER).radius(tokens::RADIUS_SM),
-        row([
-            button("Cancel").key(KEY_CANCEL),
-            spacer(),
-            button("Move").key(KEY_CONFIRM).primary(),
-        ])
-        .gap(tokens::SPACE_2)
-        .width(Size::Fill(1.0))
-        .align(Align::Center),
     ];
+    if let Some(err) = &state.error {
+        body.push(
+            row([
+                icon(IconName::AlertCircle)
+                    .icon_size(tokens::ICON_SM)
+                    .text_color(tokens::DESTRUCTIVE),
+                paragraph(err.clone())
+                    .text_color(tokens::DESTRUCTIVE)
+                    .font_size(tokens::TEXT_XS.size)
+                    .selectable()
+                    .width(Size::Fill(1.0)),
+            ])
+            .gap(tokens::SPACE_2)
+            .align(Align::Center)
+            .width(Size::Fill(1.0)),
+        );
+    }
+    let confirm = if state.pending.is_some() {
+        button("Moving…").key(KEY_CONFIRM).disabled()
+    } else {
+        button("Move").key(KEY_CONFIRM).primary()
+    };
+    body.push(
+        row([button("Cancel").key(KEY_CANCEL), spacer(), confirm])
+            .gap(tokens::SPACE_2)
+            .width(Size::Fill(1.0))
+            .align(Align::Center),
+    );
 
-    modal("move_to", format!("Move \"{}\" to…", state.room_name), body)
+    let el = modal("move_to", format!("Move \"{}\" to…", state.room_name), body);
+    if state.pending.is_some() {
+        // Keep frames coming while waiting so the ~5s timeout can fire
+        // without user input.
+        el.redraw_within(crate::pending::PENDING_REDRAW)
+    } else {
+        el
+    }
 }
 
 // ============================================================
@@ -266,7 +303,7 @@ pub fn handle_event(state: &mut MoveToState, event: &UiEvent, app_state: &State)
         return Some(MoveToOutcome::Handled);
     }
 
-    if event.is_click_or_activate(KEY_CONFIRM) {
+    if event.is_click_or_activate(KEY_CONFIRM) && state.pending.is_none() {
         // Re-validate at click time: permissions or the tree may have
         // shifted since the row was picked (render gates the list, this
         // is the second half of the render-time + click-time contract).
