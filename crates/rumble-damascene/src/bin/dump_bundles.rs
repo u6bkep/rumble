@@ -147,6 +147,13 @@ enum Scene {
     ModelLightbox,
     /// Connection lost with an error message in the toolbar.
     ConnectionLost,
+    /// Kicked/banned by a moderator: the persistent notice card
+    /// (actor + reason + ban duration) above the server picker.
+    Kicked,
+    /// Live session where an outgoing message failed to send ("Not
+    /// delivered — click to retry") and a command failure rendered as
+    /// a chat error row.
+    ChatSendFailed,
     /// Cert acceptance modal up over the disconnected backdrop.
     CertPending,
     /// First-run wizard: choose between local key and ssh-agent.
@@ -246,6 +253,8 @@ impl Scene {
         Scene::ConnectedModelPreview,
         Scene::ModelLightbox,
         Scene::ConnectionLost,
+        Scene::Kicked,
+        Scene::ChatSendFailed,
         Scene::CertPending,
         Scene::WizardSelectMethod,
         Scene::WizardGenerateLocal,
@@ -298,6 +307,8 @@ impl Scene {
             Scene::ConnectedModelPreview => "connected_model_preview",
             Scene::ModelLightbox => "model_lightbox",
             Scene::ConnectionLost => "connection_lost",
+            Scene::Kicked => "kicked",
+            Scene::ChatSendFailed => "chat_send_failed",
             Scene::CertPending => "cert_pending",
             Scene::WizardSelectMethod => "wizard_select_method",
             Scene::WizardGenerateLocal => "wizard_generate_local",
@@ -392,6 +403,17 @@ impl Scene {
                 },
                 ..State::default()
             },
+            Scene::Kicked => State {
+                connection: ConnectionState::ConnectionLost {
+                    error: "stream closed by peer".into(),
+                },
+                kicked: Some(rumble_client::KickedInfo {
+                    actor: "alice".into(),
+                    message: "Banned by alice (permanent): repeated spam after warnings".into(),
+                }),
+                ..State::default()
+            },
+            Scene::ChatSendFailed => chat_send_failed_state(),
             Scene::CertPending => State {
                 connection: ConnectionState::CertificatePending {
                     cert_info: demo_pending_cert(),
@@ -642,6 +664,7 @@ impl Scene {
                 app.set_elevate_state_for_test(ElevateState {
                     password: "••••••••".to_string(),
                     error: Some("Incorrect password".to_string()),
+                    pending: None,
                 });
             }
             Scene::ModerationBan => app.open_kick_ban_for_test(true),
@@ -782,6 +805,7 @@ fn make_chat_full(
         kind,
         attachment,
         visibility: ChatMessageVisibility::Normal,
+        delivery_failed: false,
     }
 }
 
@@ -1426,6 +1450,26 @@ fn demo_preview_image() -> Image {
 /// Connected state whose shared-file message carries a 3D-model offer
 /// (`bracket.stl`) instead of the default markdown file, so the model
 /// preview / lightbox scenes dispatch through the model path.
+/// Live session where the last outgoing message failed to send and a
+/// server command rejection landed as a chat error row.
+fn chat_send_failed_state() -> State {
+    let mut state = connected_state();
+    let log = std::sync::Arc::make_mut(&mut state.chat_messages);
+    let mut failed = make_chat(21, "alice", "anyone around?", ChatMessageKind::Room);
+    failed.sender_id = Some(1);
+    failed.delivery_failed = true;
+    log.push(failed);
+    let mut err = make_chat(
+        22,
+        "",
+        "You don't have permission to join 'Work'",
+        ChatMessageKind::Room,
+    );
+    err.visibility = ChatMessageVisibility::SystemError;
+    log.push(err);
+    state
+}
+
 fn connected_state_with_model() -> State {
     let mut state = connected_state();
     if let Some(msg) = std::sync::Arc::make_mut(&mut state.chat_messages).last_mut() {

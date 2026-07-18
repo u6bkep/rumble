@@ -77,6 +77,20 @@ pub enum ChatEvent {
     /// Renders as italic system text; never goes on the wire.
     SystemNotice { text: String },
 
+    /// Locally-generated **error** notice (failed command results,
+    /// permission denials, kick/ban notifications). Renders as an
+    /// error row (destructive color + icon) that persists in the log
+    /// like any message; never goes on the wire.
+    ErrorNotice { text: String },
+
+    /// Delivery status of one of our own echoed messages changed:
+    /// `failed = true` when the transport send failed (mark the echo
+    /// "Not delivered"), `failed = false` when a retry succeeded.
+    /// Projection mutates the matching entry in place and bumps
+    /// `chat_epoch` (the log's pure-append contract doesn't cover
+    /// in-place edits).
+    DeliveryChanged { id: [u8; 16], failed: bool },
+
     /// Sender-side in-flight file-share card was started. Carries the
     /// `ChatMessageVisibility::SenderDraft` entry to insert.
     SenderDraftInserted { msg: ChatMessage },
@@ -218,15 +232,27 @@ pub enum ConnectionEvent {
     /// server crash). Reconnect logic keys off this.
     ConnectionLost { error: String },
 
-    /// Server kicked us off. Carries the reason for the disconnect
-    /// dialog. Projection sets `state.kicked = Some(reason)`.
-    Kicked { reason: String },
+    /// Server kicked or banned us. Carries the moderator and the
+    /// removal message for the disconnect surface. Projection sets
+    /// `state.kicked = Some(KickedInfo { actor, message })`.
+    Kicked { actor: String, message: String },
 
     /// Server denied a command we issued (insufficient permission).
-    /// Not folded into `State`; the receiver task surfaces it to the
-    /// user via `BackendEvent::Toast`. This variant exists for typed
-    /// bus subscribers.
+    /// The wire payload carries no command name, so the projection
+    /// folds it into `State::command_results` with `command: None`;
+    /// a UI surface with a single command in flight attributes it to
+    /// that command.
     PermissionDenied { message: String },
+
+    /// Server replied to a command with a `CommandResult` (success or
+    /// failure, with the originating command's name). Projection folds
+    /// it into `State::command_results` so UI surfaces awaiting an
+    /// in-flight command can resolve it.
+    CommandFinished {
+        command: String,
+        success: bool,
+        message: String,
+    },
 
     /// Superuser elevation transitioned. `is_elevated` mirrors the
     /// server's view; updated locally only after the server

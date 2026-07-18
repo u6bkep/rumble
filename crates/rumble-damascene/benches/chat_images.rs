@@ -169,6 +169,7 @@ fn make_image_chat(seq: u32, sender: &str) -> ChatMessage {
         kind: ChatMessageKind::Room,
         attachment: Some(noise_attachment(seq)),
         visibility: ChatMessageVisibility::Normal,
+        delivery_failed: false,
     }
 }
 

@@ -175,7 +175,56 @@ const KEY_FORM_USER: &str = "server_form:user";
 
 /// Render the disconnected-state center area: header, optional status
 /// banner, and the saved-server list (or empty-state placeholder).
-pub fn render_center(state: &State, recent_servers: &[RecentServer]) -> El {
+/// Routed key for dismissing the kicked/banned notice card.
+pub const KEY_KICKED_DISMISS: &str = "server:kicked:dismiss";
+
+/// The kicked/banned notice card shown above the saved-server list:
+/// who removed us and the server's message (for bans that message
+/// carries the duration and reason). Persistent until dismissed —
+/// the moderation dialog promises moderators the reason is "Shown to
+/// the user", and this is where that happens.
+fn kicked_card(info: &rumble_client::KickedInfo) -> El {
+    let is_ban = info.message.starts_with("Banned by ");
+    let title = if is_ban {
+        "You were banned from the server"
+    } else {
+        "You were kicked from the server"
+    };
+    let detail = if info.message.is_empty() {
+        format!("Removed by {} — no reason given.", info.actor)
+    } else if is_ban {
+        // Ban messages already carry actor + duration + reason.
+        info.message.clone()
+    } else {
+        format!("Kicked by {}: {}", info.actor, info.message)
+    };
+    row([
+        icon(IconName::AlertCircle)
+            .icon_size(tokens::ICON_MD)
+            .text_color(tokens::DESTRUCTIVE),
+        column([
+            text(title).semibold().text_color(tokens::DESTRUCTIVE).wrap_text(),
+            paragraph(detail)
+                .font_size(tokens::TEXT_SM.size)
+                .selectable()
+                .width(Size::Fill(1.0)),
+        ])
+        .gap(tokens::SPACE_1)
+        .width(Size::Fill(1.0)),
+        button("Dismiss").key(KEY_KICKED_DISMISS).secondary(),
+    ])
+    .key("server:kicked")
+    .gap(tokens::SPACE_3)
+    .align(Align::Center)
+    .padding(Sides::all(tokens::SPACE_3))
+    .stroke(tokens::DESTRUCTIVE)
+    .radius(tokens::RADIUS_MD)
+    .width(Size::Fill(1.0))
+}
+
+/// `kicked`: the kicked/banned notice to surface above the list —
+/// `Some` when `state.kicked` is set and the user hasn't dismissed it.
+pub fn render_center(state: &State, recent_servers: &[RecentServer], kicked: Option<&rumble_client::KickedInfo>) -> El {
     // Connection-status banner above the list. Most disconnected
     // states have nothing to say (Disconnected idle); Connecting /
     // ConnectionLost / CertPending get a one-line status so the
@@ -235,6 +284,13 @@ pub fn render_center(state: &State, recent_servers: &[RecentServer]) -> El {
     };
 
     let mut children: Vec<El> = vec![header, divider()];
+    if let Some(info) = kicked {
+        children.push(
+            row([kicked_card(info)])
+                .padding(Sides::xy(tokens::SPACE_4, tokens::SPACE_2))
+                .width(Size::Fill(1.0)),
+        );
+    }
     if let Some(banner) = status_banner {
         children.push(
             row([banner])

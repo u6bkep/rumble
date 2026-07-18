@@ -248,6 +248,14 @@ pub struct AdminState {
     /// any state beyond the open group — the menu items are pure
     /// commands.
     pub action_menu: Option<String>,
+
+    /// Most recent failed admin-command result (group create/delete,
+    /// permission toggle, membership edit). Admin actions fire
+    /// immediately with no pending round-trip, so failures surface
+    /// here as a persistent inline banner at the top of the tab —
+    /// dismissed explicitly, never auto-removed. Fed by the App's
+    /// per-frame scan of `State::command_results`.
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -314,6 +322,7 @@ fn membership_edit(public_key: [u8; 32], group: String, add: bool, expires_at: u
 // reject names containing `:` to keep that invariant.
 
 const KEY_ELEVATE: &str = "admin:elevate";
+const KEY_ERROR_DISMISS: &str = "admin:error:dismiss";
 const KEY_SEARCH: &str = "admin:search";
 const KEY_NEW_GROUP_OPEN: &str = "admin:newgroup:open";
 const KEY_NEW_GROUP_NAME: &str = "admin:newgroup:name";
@@ -397,6 +406,29 @@ fn parse_group_route(route: &str) -> Option<(&str, &str, Option<&str>)> {
 /// so the body is never empty in practice.
 pub fn render(state: &AdminState, app_state: &State, selection: &Selection) -> El {
     let mut sections: Vec<El> = Vec::new();
+
+    if let Some(err) = &state.last_error {
+        sections.push(
+            row([
+                icon(IconName::AlertCircle)
+                    .icon_size(tokens::ICON_SM)
+                    .text_color(tokens::DESTRUCTIVE),
+                paragraph(err.clone())
+                    .text_color(tokens::DESTRUCTIVE)
+                    .font_size(tokens::TEXT_SM.size)
+                    .selectable()
+                    .width(Size::Fill(1.0)),
+                button("Dismiss").key(KEY_ERROR_DISMISS).secondary(),
+            ])
+            .key("admin:error")
+            .gap(tokens::SPACE_2)
+            .align(Align::Center)
+            .padding(Sides::all(tokens::SPACE_3))
+            .stroke(tokens::DESTRUCTIVE)
+            .radius(tokens::RADIUS_MD)
+            .width(Size::Fill(1.0)),
+        );
+    }
 
     if can_elevate(app_state) {
         sections.push(render_superuser_section(app_state));
@@ -1050,6 +1082,12 @@ pub fn handle_event(
     let Some(route) = event.route() else {
         return AdminOutcome::Ignored;
     };
+
+    // Inline error banner dismissal.
+    if route == KEY_ERROR_DISMISS {
+        state.last_error = None;
+        return AdminOutcome::Handled;
+    }
 
     // Superuser elevation hand-off. Re-check the capability at click
     // time so a stale tree can't open the prompt after SUDO was revoked.

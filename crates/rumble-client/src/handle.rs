@@ -310,6 +310,8 @@ impl<P: Platform> BackendHandle<P> {
             effective_permissions: 0,
             per_room_permissions: HashMap::new(),
             kicked: None,
+            command_results: vec![],
+            command_result_seq: 0,
             group_definitions: vec![],
             slash_commands: vec![],
             registered_users: vec![],
@@ -1126,6 +1128,7 @@ async fn run_connection_task<P: Platform>(
                                 kind: Default::default(),
                                 attachment: Some(attachment),
                                 visibility: crate::events::ChatMessageVisibility::SenderMirror,
+                            delivery_failed: false,
                             },
                         });
                     }
@@ -1285,9 +1288,8 @@ async fn run_connection_task<P: Platform>(
                                 let command_tx_clone = command_tx.clone();
                                 let ft_slot_for_recv = file_transfer_slot.clone();
                                 let bus_for_recv = bus.clone();
-                                let events_for_recv = events.clone();
                                 tokio::spawn(async move {
-                                    run_receiver_task(recv_stream, state_clone, audio_task_clone, command_tx_clone, ft_slot_for_recv, bus_for_recv, events_for_recv, close_flag, teardown_tx_clone, generation).await;
+                                    run_receiver_task(recv_stream, state_clone, audio_task_clone, command_tx_clone, ft_slot_for_recv, bus_for_recv, close_flag, teardown_tx_clone, generation).await;
                                 });
 
                                 // Spawn stream dispatch task for server-initiated bi-directional streams
@@ -1468,9 +1470,8 @@ async fn run_connection_task<P: Platform>(
                                     let command_tx_clone = command_tx.clone();
                                     let ft_slot_for_recv = file_transfer_slot.clone();
                                     let bus_for_recv = bus.clone();
-                                    let events_for_recv = events.clone();
                                     tokio::spawn(async move {
-                                        run_receiver_task(recv_stream, state_clone, audio_task_clone, command_tx_clone, ft_slot_for_recv, bus_for_recv, events_for_recv, close_flag, teardown_tx_clone, generation).await;
+                                        run_receiver_task(recv_stream, state_clone, audio_task_clone, command_tx_clone, ft_slot_for_recv, bus_for_recv, close_flag, teardown_tx_clone, generation).await;
                                     });
 
                                     // Spawn stream dispatch task for server-initiated bi-directional streams
@@ -1624,112 +1625,162 @@ async fn run_connection_task<P: Platform>(
                     }
 
                     Command::SendChat { text } => {
-                        if transport.is_some() {
-                            let message_id = uuid::Uuid::new_v4().into_bytes();
-                            let timestamp = std::time::SystemTime::now();
-                            let timestamp_ms = timestamp
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis() as i64;
-                            let env = proto::Envelope {
-                                state_hash: Vec::new(),
-                                payload: Some(Payload::ChatMessage(proto::ChatMessage {
-                                    id: message_id.to_vec(),
-                                    timestamp_ms,
-                                    sender: client_name.clone(),
-                                    text: text.clone(),
-                                    tree: None,
-                                    attachment: None,
-                                })),
-                            };
-                            send_tracked(&mut transport, &local_close, &env, &bus, &audio_task).await;
-                            // Insert locally — server no longer echoes chat
-                            // back to the sender. Projection applies the push.
-                            let my_uid = read_state(&state).my_user_id;
-                            let _ = bus.chat.send(crate::ChatEvent::MessageAdded {
-                                msg: crate::events::ChatMessage {
-                                    id: message_id,
-                                    sender: client_name.clone(),
-                                    sender_id: my_uid,
-                                    text,
-                                    timestamp,
-                                    kind: crate::events::ChatMessageKind::Room,
-                                    attachment: None,
-                                    visibility: crate::events::ChatMessageVisibility::Normal,
-                                },
-                            });
-                        }
+                        let message_id = uuid::Uuid::new_v4().into_bytes();
+                        let timestamp = std::time::SystemTime::now();
+                        let timestamp_ms = timestamp
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as i64;
+                        let env = proto::Envelope {
+                            state_hash: Vec::new(),
+                            payload: Some(Payload::ChatMessage(proto::ChatMessage {
+                                id: message_id.to_vec(),
+                                timestamp_ms,
+                                sender: client_name.clone(),
+                                text: text.clone(),
+                                tree: None,
+                                attachment: None,
+                            })),
+                        };
+                        // The echo must not lie: track the send outcome and
+                        // mark the local copy "Not delivered" when the write
+                        // failed (dead transport included), so the sender can
+                        // see it never went out and click to retry.
+                        let delivered = send_tracked(&mut transport, &local_close, &env, &bus, &audio_task).await;
+                        // Insert locally — server no longer echoes chat
+                        // back to the sender. Projection applies the push.
+                        let my_uid = read_state(&state).my_user_id;
+                        let _ = bus.chat.send(crate::ChatEvent::MessageAdded {
+                            msg: crate::events::ChatMessage {
+                                id: message_id,
+                                sender: client_name.clone(),
+                                sender_id: my_uid,
+                                text,
+                                timestamp,
+                                kind: crate::events::ChatMessageKind::Room,
+                                attachment: None,
+                                visibility: crate::events::ChatMessageVisibility::Normal,
+                                delivery_failed: !delivered,
+                            },
+                        });
                     }
 
                     Command::SendTreeChat { text } => {
-                        if transport.is_some() {
-                            let message_id = uuid::Uuid::new_v4().into_bytes();
-                            let timestamp = std::time::SystemTime::now();
-                            let timestamp_ms = timestamp
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis() as i64;
-                            let env = proto::Envelope {
-                                state_hash: Vec::new(),
-                                payload: Some(Payload::ChatMessage(proto::ChatMessage {
-                                    id: message_id.to_vec(),
-                                    timestamp_ms,
-                                    sender: client_name.clone(),
-                                    text: text.clone(),
-                                    tree: Some(true),
-                                    attachment: None,
-                                })),
-                            };
-                            send_tracked(&mut transport, &local_close, &env, &bus, &audio_task).await;
-                            let my_uid = read_state(&state).my_user_id;
-                            let _ = bus.chat.send(crate::ChatEvent::MessageAdded {
-                                msg: crate::events::ChatMessage {
-                                    id: message_id,
-                                    sender: client_name.clone(),
-                                    sender_id: my_uid,
-                                    text,
-                                    timestamp,
-                                    kind: crate::events::ChatMessageKind::Tree,
-                                    attachment: None,
-                                    visibility: crate::events::ChatMessageVisibility::Normal,
-                                },
-                            });
-                        }
+                        let message_id = uuid::Uuid::new_v4().into_bytes();
+                        let timestamp = std::time::SystemTime::now();
+                        let timestamp_ms = timestamp
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as i64;
+                        let env = proto::Envelope {
+                            state_hash: Vec::new(),
+                            payload: Some(Payload::ChatMessage(proto::ChatMessage {
+                                id: message_id.to_vec(),
+                                timestamp_ms,
+                                sender: client_name.clone(),
+                                text: text.clone(),
+                                tree: Some(true),
+                                attachment: None,
+                            })),
+                        };
+                        let delivered = send_tracked(&mut transport, &local_close, &env, &bus, &audio_task).await;
+                        let my_uid = read_state(&state).my_user_id;
+                        let _ = bus.chat.send(crate::ChatEvent::MessageAdded {
+                            msg: crate::events::ChatMessage {
+                                id: message_id,
+                                sender: client_name.clone(),
+                                sender_id: my_uid,
+                                text,
+                                timestamp,
+                                kind: crate::events::ChatMessageKind::Tree,
+                                attachment: None,
+                                visibility: crate::events::ChatMessageVisibility::Normal,
+                                delivery_failed: !delivered,
+                            },
+                        });
                     }
 
                     Command::SendDirectMessage { target_user_id, target_username, text } => {
-                        if transport.is_some() {
-                            let message_id = uuid::Uuid::new_v4().into_bytes();
-                            let timestamp = std::time::SystemTime::now();
-                            let timestamp_ms = timestamp
+                        let message_id = uuid::Uuid::new_v4().into_bytes();
+                        let timestamp = std::time::SystemTime::now();
+                        let timestamp_ms = timestamp
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as i64;
+                        let env = proto::Envelope {
+                            state_hash: Vec::new(),
+                            payload: Some(Payload::DirectMessage(proto::DirectMessage {
+                                target_user_id,
+                                text: text.clone(),
+                                id: message_id.to_vec(),
+                                timestamp_ms,
+                            })),
+                        };
+                        let delivered = send_tracked(&mut transport, &local_close, &env, &bus, &audio_task).await;
+                        let my_uid = read_state(&state).my_user_id;
+                        let _ = bus.chat.send(crate::ChatEvent::MessageAdded {
+                            msg: crate::events::ChatMessage {
+                                id: message_id,
+                                sender: client_name.clone(),
+                                sender_id: my_uid,
+                                text,
+                                timestamp,
+                                kind: crate::events::ChatMessageKind::DirectMessage {
+                                    other_user_id: target_user_id,
+                                    other_username: target_username,
+                                },
+                                attachment: None,
+                                visibility: crate::events::ChatMessageVisibility::Normal,
+                                delivery_failed: !delivered,
+                            },
+                        });
+                    }
+
+                    Command::RetryMessage { message_id } => {
+                        // Re-send a previously failed echo with its original
+                        // id/timestamp (receivers dedup by id if the first
+                        // attempt half-arrived). Only wire-roundtrip kinds
+                        // are retryable; attachment shares have their own
+                        // transfer-driven retry surface.
+                        let msg = read_state(&state)
+                            .chat_messages
+                            .iter()
+                            .find(|m| m.id == message_id && m.delivery_failed && m.attachment.is_none())
+                            .cloned();
+                        if let Some(msg) = msg {
+                            let timestamp_ms = msg
+                                .timestamp
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .unwrap_or_default()
                                 .as_millis() as i64;
+                            let payload = match &msg.kind {
+                                crate::events::ChatMessageKind::Room | crate::events::ChatMessageKind::Tree => {
+                                    Payload::ChatMessage(proto::ChatMessage {
+                                        id: message_id.to_vec(),
+                                        timestamp_ms,
+                                        sender: client_name.clone(),
+                                        text: msg.text.clone(),
+                                        tree: matches!(msg.kind, crate::events::ChatMessageKind::Tree).then_some(true),
+                                        attachment: None,
+                                    })
+                                }
+                                crate::events::ChatMessageKind::DirectMessage { other_user_id, .. } => {
+                                    Payload::DirectMessage(proto::DirectMessage {
+                                        target_user_id: *other_user_id,
+                                        text: msg.text.clone(),
+                                        id: message_id.to_vec(),
+                                        timestamp_ms,
+                                    })
+                                }
+                            };
                             let env = proto::Envelope {
                                 state_hash: Vec::new(),
-                                payload: Some(Payload::DirectMessage(proto::DirectMessage {
-                                    target_user_id,
-                                    text: text.clone(),
-                                    id: message_id.to_vec(),
-                                    timestamp_ms,
-                                })),
+                                payload: Some(payload),
                             };
-                            send_tracked(&mut transport, &local_close, &env, &bus, &audio_task).await;
-                            let my_uid = read_state(&state).my_user_id;
-                            let _ = bus.chat.send(crate::ChatEvent::MessageAdded {
-                                msg: crate::events::ChatMessage {
-                                    id: message_id,
-                                    sender: client_name.clone(),
-                                    sender_id: my_uid,
-                                    text,
-                                    timestamp,
-                                    kind: crate::events::ChatMessageKind::DirectMessage {
-                                        other_user_id: target_user_id,
-                                        other_username: target_username,
-                                    },
-                                    attachment: None,
-                                    visibility: crate::events::ChatMessageVisibility::Normal,
-                                },
+                            let delivered = send_tracked(&mut transport, &local_close, &env, &bus, &audio_task).await;
+                            let _ = bus.chat.send(crate::ChatEvent::DeliveryChanged {
+                                id: message_id,
+                                failed: !delivered,
                             });
                         }
                     }
@@ -1849,6 +1900,7 @@ async fn run_connection_task<P: Platform>(
                                         kind: Default::default(),
                                         attachment: Some(attachment.clone()),
                                         visibility: crate::events::ChatMessageVisibility::SenderDraft,
+                                    delivery_failed: false,
                                     },
                                 });
                                 // Watcher broadcasts once the upload succeeds.
@@ -2396,10 +2448,6 @@ async fn run_receiver_task(
     command_tx: mpsc::UnboundedSender<Command>,
     file_transfer_slot: Arc<RwLock<Option<Arc<dyn FileTransferPlugin>>>>,
     bus: crate::projection::EventBus,
-    // UI notification path for server messages that demand user-visible
-    // feedback (e.g. PermissionDenied → toast); the bus only feeds the
-    // projection and external subscribers, neither of which renders.
-    events: EventSink,
     // Set by the connection task when *it* tears the transport down
     // (Disconnect/Shutdown). When set, the close we observe below is
     // intentional, so we must not emit `ConnectionLost`.
@@ -2416,7 +2464,7 @@ async fn run_receiver_task(
         match tokio::time::timeout(RECV_TIMEOUT, recv.recv()).await {
             Ok(Ok(Some(frame))) => {
                 if let Ok(env) = proto::Envelope::decode(&*frame) {
-                    handle_server_message(env, &state, &command_tx, &bus, &events);
+                    handle_server_message(env, &state, &command_tx, &bus);
                 }
             }
             Ok(Ok(None)) => {
@@ -2635,25 +2683,28 @@ fn handle_server_message(
     state: &Arc<RwLock<State>>,
     command_tx: &mpsc::UnboundedSender<Command>,
     bus: &crate::projection::EventBus,
-    events: &EventSink,
 ) {
     match env.payload {
         Some(Payload::CommandResult(cr)) => {
-            // A failed room-ACL save also gets a toast: the editor modal has
-            // already closed by the time the result arrives, so the chat-log
-            // notice alone is easy to miss. The conflict path (#38 — "ACLs
-            // changed while you were editing") rides this; reopening the
-            // editor shows the fresh rules, since the concurrent admin's
-            // RoomAclChanged broadcast has already updated local state.
-            if !cr.success && cr.command == "SetRoomAcl" {
-                events.send(BackendEvent::Toast {
-                    level: NotificationLevel::Error,
-                    text: cr.message.clone(),
-                });
+            // Fold the outcome into `State::command_results` (via the
+            // projection) so a modal with this command in flight resolves
+            // it — inline error on failure, close on success. Errors are
+            // deliberately NOT toasted: toasts disappear, leave no
+            // record, and can't be copied.
+            let _ = bus.connection.send(crate::ConnectionEvent::CommandFinished {
+                command: cr.command.clone(),
+                success: cr.success,
+                message: cr.message.clone(),
+            });
+            // Every result also lands in the chat log as a persistent
+            // record: successes as a system notice, failures as an
+            // error row (the surface for commands fired outside a
+            // modal — join denials, composer-driven DMs, …).
+            if cr.success {
+                add_local_message(bus, format!("✔ {}", cr.message));
+            } else {
+                let _ = bus.chat.send(crate::ChatEvent::ErrorNotice { text: cr.message });
             }
-            // Display command results as local chat messages
-            let prefix = if cr.success { "✔" } else { "✖" };
-            add_local_message(bus, format!("{} {}", prefix, cr.message));
         }
         Some(Payload::ServerEvent(se)) => {
             if let Some(kind) = se.kind {
@@ -2763,6 +2814,7 @@ fn handle_server_message(
                                 kind,
                                 attachment,
                                 visibility: crate::events::ChatMessageVisibility::Normal,
+                                delivery_failed: false,
                             },
                         });
                     }
@@ -2788,6 +2840,7 @@ fn handle_server_message(
                                 },
                                 attachment: None,
                                 visibility: crate::events::ChatMessageVisibility::Normal,
+                                delivery_failed: false,
                             },
                         });
                     }
@@ -2802,11 +2855,11 @@ fn handle_server_message(
         }
         Some(Payload::PermissionDenied(pd)) => {
             warn!("Permission denied: {}", pd.message);
-            // The toast is the user-facing surface for a denial — a
-            // rejected join/create/kick/ACL action must produce visible
-            // feedback. The bus event remains for typed subscribers.
-            events.send(BackendEvent::Toast {
-                level: NotificationLevel::Warn,
+            // Persistent, copyable record in the chat log (errors are
+            // never toasted). The bus event additionally lands in
+            // `State::command_results` via the projection, so a modal
+            // with a command in flight can surface it inline.
+            let _ = bus.chat.send(crate::ChatEvent::ErrorNotice {
                 text: pd.message.clone(),
             });
             let _ = bus
@@ -2816,14 +2869,24 @@ fn handle_server_message(
         Some(Payload::UserKicked(uk)) => {
             let my_user_id = read_state(state).my_user_id;
             if my_user_id == Some(uk.user_id) {
-                // We were kicked
-                let reason = if uk.reason.is_empty() {
-                    format!("Kicked by {}", uk.kicked_by)
+                // We were kicked (or banned — the server formats the ban
+                // details into `reason`). `state.kicked` drives the
+                // persistent disconnect surface; the chat error row keeps
+                // a copyable record in the log.
+                let display_text = if uk.reason.is_empty() {
+                    format!("Removed from the server by {}", uk.kicked_by)
+                } else if uk.reason.starts_with("Banned by ") {
+                    // Ban messages already name the actor + duration.
+                    uk.reason.clone()
                 } else {
                     format!("Kicked by {}: {}", uk.kicked_by, uk.reason)
                 };
-                warn!("{}", reason);
-                let _ = bus.connection.send(crate::ConnectionEvent::Kicked { reason });
+                warn!("{}", display_text);
+                let _ = bus.chat.send(crate::ChatEvent::ErrorNotice { text: display_text });
+                let _ = bus.connection.send(crate::ConnectionEvent::Kicked {
+                    actor: uk.kicked_by,
+                    message: uk.reason,
+                });
                 // The server will close the connection, so we don't need to disconnect explicitly
             } else {
                 // Another user was kicked - they'll get a UserLeft event too

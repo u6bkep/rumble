@@ -714,6 +714,15 @@ pub enum ChatMessageVisibility {
     /// exists solely so chat-history-sync includes the share when a
     /// late peer asks for history.
     SenderMirror,
+    /// Locally-generated **error** notice (failed command results,
+    /// permission denials, kick/ban notifications). Like [`System`]
+    /// it never goes on the wire and is excluded from history sync,
+    /// but renders with error styling (destructive color + icon)
+    /// instead of the muted italic system look. Persists in the log
+    /// like any other message so failures always leave a record.
+    ///
+    /// [`System`]: ChatMessageVisibility::System
+    SystemError,
 }
 
 impl ChatMessageVisibility {
@@ -732,9 +741,14 @@ impl ChatMessageVisibility {
     }
 
     /// Whether this entry is a locally-generated system notice
-    /// (styled italic, no sender header).
+    /// (no sender header; never crossed the wire).
     pub fn is_system(self) -> bool {
-        matches!(self, Self::System)
+        matches!(self, Self::System | Self::SystemError)
+    }
+
+    /// Whether this entry is an error-styled system notice.
+    pub fn is_error(self) -> bool {
+        matches!(self, Self::SystemError)
     }
 }
 
@@ -770,6 +784,15 @@ pub struct ChatMessage {
     /// filter, and peers receive a clean copy via the normal envelope).
     #[serde(skip)]
     pub visibility: ChatMessageVisibility,
+    /// True when this is our own outgoing message whose transport send
+    /// failed — the local echo exists but the server never received it.
+    /// Rendered as a "Not delivered" row with a click-to-retry
+    /// affordance; excluded from chat-history-sync shares (peers never
+    /// saw it). Cleared when a retry succeeds
+    /// ([`ChatEvent::DeliveryChanged`][crate::ChatEvent::DeliveryChanged]).
+    /// Client-only; never serialized.
+    #[serde(skip)]
+    pub delivery_failed: bool,
 }
 
 // =============================================================================
@@ -872,7 +895,9 @@ impl ChatHistoryContent {
     pub fn from_messages(messages: &[ChatMessage]) -> Self {
         let entries = messages
             .iter()
-            .filter(|m| m.visibility.included_in_history_sync())
+            // A failed send never reached the server, so peers must not
+            // learn about it via a history share either.
+            .filter(|m| m.visibility.included_in_history_sync() && !m.delivery_failed)
             .map(|m| ChatHistoryEntry {
                 id: hex::encode(m.id),
                 sender: m.sender.clone(),
@@ -926,6 +951,7 @@ impl ChatHistoryContent {
                     kind: ChatMessageKind::default(),
                     attachment: e.attachment.clone(),
                     visibility: ChatMessageVisibility::Normal,
+                    delivery_failed: false,
                 })
             })
             .collect()
@@ -1040,6 +1066,43 @@ pub use rumble_client_traits::codec::{
 };
 
 // =============================================================================
+// Command outcomes / kick info
+// =============================================================================
+
+/// One server-reported command outcome, kept in
+/// [`State::command_results`].
+///
+/// Produced from `CommandResult` envelopes (which carry the command
+/// name) and from `PermissionDenied` envelopes (which don't — those
+/// land with `command: None` and are attributed by the UI to whatever
+/// single command it has in flight, if any).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CommandOutcome {
+    /// Monotonic sequence number (see [`State::command_result_seq`]).
+    pub seq: u64,
+    /// Server-reported command name (`"SetRoomAcl"`, `"KickUser"`, …).
+    /// `None` for `PermissionDenied` replies, which carry no name.
+    pub command: Option<String>,
+    pub success: bool,
+    /// Human-readable server message (success confirmation or error).
+    pub message: String,
+}
+
+/// Why we were removed from the server — populated from the server's
+/// `UserKicked` notification when it targets us. For bans the server
+/// formats `message` as "Banned by <actor> (<duration>): <reason>",
+/// so duration and reason ride along; for kicks `message` is the
+/// moderator-entered reason (possibly empty).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct KickedInfo {
+    /// Username of the moderator who removed us.
+    pub actor: String,
+    /// Human-readable removal message shown on the disconnect surface.
+    /// May be empty (kick with no reason given).
+    pub message: String,
+}
+
+// =============================================================================
 // Main State Struct
 // =============================================================================
 
@@ -1097,8 +1160,21 @@ pub struct State {
     /// Per-room effective permissions (room UUID -> permission bitmask).
     /// Populated from server-computed values in ServerState and updated on ACL changes.
     pub per_room_permissions: HashMap<Uuid, u32>,
-    /// Kick reason if we were kicked (for disconnect dialog). Cleared after reading.
-    pub kicked: Option<String>,
+    /// Set when the server kicked or banned us — actor + human-readable
+    /// message for the disconnect surface. Persists until the next
+    /// successful connect (the UI tracks its own dismissal).
+    pub kicked: Option<KickedInfo>,
+    /// Recent server command outcomes (`CommandResult` replies and
+    /// `PermissionDenied` responses), newest last, capped to a small
+    /// window. UI surfaces that fire a command and wait for its result
+    /// (modals with in-flight submits) poll this by command name and
+    /// sequence number. Cleared on a new connection attempt;
+    /// `command_result_seq` stays monotonic across sessions so a
+    /// pending watcher armed against an old seq can never mismatch.
+    pub command_results: Vec<CommandOutcome>,
+    /// Sequence number of the newest entry in `command_results`
+    /// (0 = none yet). Monotonic for the lifetime of the backend.
+    pub command_result_seq: u64,
     /// Server-defined permission group definitions (synced from ServerState).
     pub group_definitions: Vec<Group>,
     /// Slash commands the server advertises (synced from ServerState), for
@@ -1218,6 +1294,14 @@ pub enum Command {
         target_user_id: u64,
         target_username: String,
         text: String,
+    },
+    /// Retry a previously failed chat/DM/tree send. Looks the message
+    /// up in the chat log by id and re-sends it with the same id and
+    /// timestamp (so receivers dedup if the original half-arrived).
+    /// The outcome lands as a
+    /// [`ChatEvent::DeliveryChanged`][crate::ChatEvent::DeliveryChanged].
+    RetryMessage {
+        message_id: [u8; 16],
     },
     /// Add a local status message (not sent to server).
     LocalMessage {
@@ -1500,6 +1584,10 @@ impl std::fmt::Debug for Command {
                 .field("target_username", target_username)
                 .field("text", text)
                 .finish(),
+            Command::RetryMessage { message_id } => f
+                .debug_struct("RetryMessage")
+                .field("message_id", &hex::encode(message_id))
+                .finish(),
             Command::LocalMessage { text } => f.debug_struct("LocalMessage").field("text", text).finish(),
             Command::SetInputDevice { device_id } => {
                 f.debug_struct("SetInputDevice").field("device_id", device_id).finish()
@@ -1705,6 +1793,8 @@ mod tests {
             effective_permissions: 0,
             per_room_permissions: HashMap::new(),
             kicked: None,
+            command_results: vec![],
+            command_result_seq: 0,
             group_definitions: vec![],
             slash_commands: vec![],
             registered_users: vec![],
