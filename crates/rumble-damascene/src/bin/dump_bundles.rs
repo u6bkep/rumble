@@ -755,6 +755,9 @@ fn make_user(id: u64, name: &str, room: u128, mut tweak: impl FnMut(&mut User)) 
         is_elevated: false,
         groups: Vec::new(),
         label: None,
+        // Deterministic fixture key derived from the user id — scenes
+        // must not depend on wall-clock or randomness.
+        public_key: Some([id as u8; 32]),
     };
     tweak(&mut u);
     u

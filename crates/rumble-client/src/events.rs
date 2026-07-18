@@ -1200,6 +1200,13 @@ pub enum Command {
         room_id: Uuid,
         new_parent_id: Uuid,
     },
+    /// Move *another* user to a different room (moderation; gated
+    /// server-side on MOVE_USER — see the server's `handle_move_user`
+    /// for the exact semantics). Self-moves use [`Command::JoinRoom`].
+    MoveUser {
+        target_user_id: u64,
+        room_id: Uuid,
+    },
     /// Set a room's description.
     SetRoomDescription {
         room_id: Uuid,
@@ -1482,6 +1489,14 @@ impl std::fmt::Debug for Command {
                 .debug_struct("MoveRoom")
                 .field("room_id", room_id)
                 .field("new_parent_id", new_parent_id)
+                .finish(),
+            Command::MoveUser {
+                target_user_id,
+                room_id,
+            } => f
+                .debug_struct("MoveUser")
+                .field("target_user_id", target_user_id)
+                .field("room_id", room_id)
                 .finish(),
             Command::SetRoomDescription { room_id, description } => f
                 .debug_struct("SetRoomDescription")

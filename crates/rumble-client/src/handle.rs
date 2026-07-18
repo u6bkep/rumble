@@ -1610,6 +1610,19 @@ async fn run_connection_task<P: Platform>(
                         }
                     }
 
+                    Command::MoveUser { target_user_id, room_id } => {
+                        if transport.is_some() {
+                            let env = proto::Envelope {
+                                state_hash: Vec::new(),
+                                payload: Some(Payload::MoveUser(proto::MoveUser {
+                                    target_user_id,
+                                    room_id: Some(room_id_from_uuid(room_id)),
+                                })),
+                            };
+                            send_tracked(&mut transport, &local_close, &env, &bus, &audio_task).await;
+                        }
+                    }
+
                     Command::SetRoomDescription { room_id, description } => {
                         if transport.is_some() {
                             let env = proto::Envelope {

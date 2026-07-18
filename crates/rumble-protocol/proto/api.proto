@@ -37,6 +37,11 @@ message User {
   // Freeform display marker set by a controller/plugin (e.g. "Mumble", "bot").
   // Meaning is defined by whatever minted the participant; empty for humans.
   optional string label = 9;
+  // Long-term Ed25519 public key (32 bytes) — the stable identity for
+  // client-side persistence across sessions (user_id is per-session).
+  // Always present for authenticated humans; absent for controller-owned
+  // participants (bridge/bot users), which have no key of their own.
+  optional bytes public_key = 10;
 }
 
 // Room definition.
@@ -171,6 +176,7 @@ message Envelope {
     SetUserGroup set_user_group = 88;
     SetRoomAcl set_room_acl = 89;
     ToggleGroupPermission toggle_group_permission = 93;
+    MoveUser move_user = 94;
 
     // Server -> Client
     PermissionDenied permission_denied = 91;
@@ -617,6 +623,15 @@ message UserKicked {
 message SetServerMute {
   uint64 target_user_id = 1;
   bool muted = 2;
+}
+
+// Move another user to a different room (moderation action).
+// Permission model mirrors Mumble's Move semantics: the sender needs
+// MOVE_USER in the target's *current* room, and either MOVE_USER in the
+// destination or the moved user must themselves hold ENTER there.
+message MoveUser {
+  uint64 target_user_id = 1;
+  RoomId room_id = 2;
 }
 
 // Elevate to superuser.
