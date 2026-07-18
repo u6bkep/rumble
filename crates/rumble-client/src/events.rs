@@ -1319,6 +1319,38 @@ pub enum Command {
     },
     /// Refresh the list of available audio devices.
     RefreshAudioDevices,
+    /// Start a connection-independent microphone preview on `device_id`
+    /// (`None` = system default). The preview opens its own capture stream
+    /// and feeds the live input meter, so "is my mic working?" is
+    /// answerable while disconnected and follows the (pending) device the
+    /// Settings dropdown points at. Re-sending with a different device
+    /// switches the preview; nothing is transmitted.
+    StartMicPreview {
+        device_id: Option<String>,
+    },
+    /// Stop the microphone preview and drop the meter back to "no signal".
+    StopMicPreview,
+    /// Play a short synthesized chime through `device_id` (`None` = system
+    /// default) so the user can verify an output device before saving it.
+    PlayOutputTestSound {
+        device_id: Option<String>,
+    },
+    /// Retry opening the currently selected device for `kind` right now —
+    /// the audio-fault banner's "Retry" action. Clears any default-device
+    /// fallback and re-attempts the user's preferred device.
+    RetryAudioDevice {
+        kind: crate::domain_events::DeviceKind,
+    },
+    /// Internal: post-interlock self-status sync emitted by the command
+    /// router after it applies the mute/deafen interlock (deafen implies
+    /// mute, unmute implies undeafen, undeafen restores pre-deafen mute).
+    /// Carries the authoritative flag pair so the connection task can
+    /// inform the server without racing the projection. UI code should
+    /// send [`Command::SetMuted`] / [`Command::SetDeafened`] instead.
+    SyncSelfStatus {
+        muted: bool,
+        deafened: bool,
+    },
 
     // Transmission control
     /// Set the voice activation mode (PTT vs Continuous).
@@ -1596,6 +1628,20 @@ impl std::fmt::Debug for Command {
                 f.debug_struct("SetOutputDevice").field("device_id", device_id).finish()
             }
             Command::RefreshAudioDevices => write!(f, "RefreshAudioDevices"),
+            Command::StartMicPreview { device_id } => {
+                f.debug_struct("StartMicPreview").field("device_id", device_id).finish()
+            }
+            Command::StopMicPreview => write!(f, "StopMicPreview"),
+            Command::PlayOutputTestSound { device_id } => f
+                .debug_struct("PlayOutputTestSound")
+                .field("device_id", device_id)
+                .finish(),
+            Command::RetryAudioDevice { kind } => f.debug_struct("RetryAudioDevice").field("kind", kind).finish(),
+            Command::SyncSelfStatus { muted, deafened } => f
+                .debug_struct("SyncSelfStatus")
+                .field("muted", muted)
+                .field("deafened", deafened)
+                .finish(),
             Command::SetVoiceMode { mode } => f.debug_struct("SetVoiceMode").field("mode", mode).finish(),
             Command::SetMuted { muted } => f.debug_struct("SetMuted").field("muted", muted).finish(),
             Command::SetDeafened { deafened } => f.debug_struct("SetDeafened").field("deafened", deafened).finish(),

@@ -2,12 +2,38 @@
 
 use super::*;
 
-pub(super) fn render_voice(pending: &PendingSettings) -> El {
+/// `ptt_bound` — whether any push-to-talk shortcut row exists that could
+/// plausibly fire (computed by the caller from the pending keyboard
+/// settings + Wayland portal status). Drives the honest PTT copy: there
+/// is no seeded default binding, so claiming one would be a lie.
+pub(super) fn render_voice(pending: &PendingSettings, ptt_bound: bool) -> El {
     let mode_slug = match pending.voice_mode {
         PersistentVoiceMode::PushToTalk => "ptt",
         PersistentVoiceMode::Continuous => "cont",
     };
     let bitrate_slug = bitrate_slug(pending.audio.bitrate);
+
+    let mode_note: El = match pending.voice_mode {
+        PersistentVoiceMode::PushToTalk if !ptt_bound => {
+            // Warning, not muted: an unbound PTT means the user cannot
+            // transmit at all in this mode.
+            paragraph(
+                "No push-to-talk key is bound — you won't be able to transmit. Add a Push-to-Talk shortcut in the \
+                 Shortcuts tab.",
+            )
+            .text_color(tokens::WARNING)
+            .font_size(tokens::TEXT_XS.size)
+        }
+        PersistentVoiceMode::PushToTalk => paragraph("Hold your push-to-talk key (see the Shortcuts tab) to transmit.")
+            .muted()
+            .font_size(tokens::TEXT_XS.size),
+        PersistentVoiceMode::Continuous => paragraph(
+            "Always transmitting. Enable a gate stage (RNNoise voice gate or noise gate) in the Processing tab to \
+             suppress silence.",
+        )
+        .muted()
+        .font_size(tokens::TEXT_XS.size),
+    };
 
     column([
         section_card(
@@ -18,15 +44,7 @@ pub(super) fn render_voice(pending: &PendingSettings) -> El {
                     &mode_slug,
                     [("ptt", "Push-to-Talk"), ("cont", "Continuous")],
                 ),
-                paragraph(match pending.voice_mode {
-                    PersistentVoiceMode::PushToTalk => "Hold the configured PTT key (default: Space) to transmit.",
-                    PersistentVoiceMode::Continuous => {
-                        "Always transmitting. Enable a gate stage (RNNoise voice gate or noise gate) in the Processing \
-                         tab to suppress silence."
-                    }
-                })
-                .muted()
-                .font_size(tokens::TEXT_XS.size),
+                mode_note,
             ],
         ),
         section_card(

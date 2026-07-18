@@ -149,6 +149,10 @@ pub struct BackendHandle<P: Platform> {
     _connect_config: ConnectConfig,
     /// Pre-generated sound effects library.
     sfx_library: std::sync::Arc<crate::sfx::SfxLibrary>,
+    /// Mute/deafen interlock state machine. Shared with the RPC command
+    /// sink so every command path applies the same semantics. See
+    /// [`SelfStatusInterlock`].
+    self_status: std::sync::Arc<std::sync::Mutex<SelfStatusInterlock>>,
     /// Reader for the live metering snapshot. The audio task publishes a
     /// fresh value per capture frame; the UI samples it each repaint.
     /// Decoupled from the projection path so 50 Hz updates don't ride
@@ -443,6 +447,7 @@ impl<P: Platform> BackendHandle<P> {
             runtime_handle,
             _connect_config: connect_config,
             sfx_library: std::sync::Arc::new(crate::sfx::SfxLibrary::new()),
+            self_status: std::sync::Arc::new(std::sync::Mutex::new(SelfStatusInterlock::default())),
             meter,
             stats,
             outputs,
@@ -573,7 +578,13 @@ impl<P: Platform> BackendHandle<P> {
     /// Commands are fire-and-forget. The backend will update state
     /// asynchronously and call the repaint callback.
     pub fn send(&self, command: Command) {
-        route_command(&self.audio_task, &self.sfx_library, &self.command_tx, command);
+        route_command(
+            &self.audio_task,
+            &self.sfx_library,
+            &self.self_status,
+            &self.command_tx,
+            command,
+        );
     }
 
     /// Build a fire-and-forget command sink that routes through
@@ -585,8 +596,71 @@ impl<P: Platform> BackendHandle<P> {
     fn command_sink(&self) -> crate::rpc::CommandSink {
         let audio_task = self.audio_task.clone();
         let sfx_library = self.sfx_library.clone();
+        let self_status = self.self_status.clone();
         let command_tx = self.command_tx.clone();
-        std::sync::Arc::new(move |command| route_command(&audio_task, &sfx_library, &command_tx, command))
+        std::sync::Arc::new(move |command| route_command(&audio_task, &sfx_library, &self_status, &command_tx, command))
+    }
+}
+
+/// Shadow state machine for the Mumble-style mute/deafen interlock.
+///
+/// The invariants live here — in the single command router every entry point
+/// (UI, hotkeys, RPC socket) funnels through — rather than being scattered
+/// across the audio task and connection task:
+///
+/// - **Deafen implies mute.** Deafening while unmuted mutes you and
+///   remembers that the mute was deafen-induced.
+/// - **Undeafen restores the pre-deafen mute state.** If you were unmuted
+///   before deafening, undeafening unmutes you again; an explicit mute
+///   (before or during the deafen) sticks.
+/// - **Unmuting while deafened also undeafens.** You can never end up
+///   transmitting while unable to hear.
+///
+/// The router translates `SetMuted`/`SetDeafened` into primitive audio-task
+/// commands for each flag plus a single [`Command::SyncSelfStatus`] carrying
+/// the authoritative post-interlock pair for the server, so the wire update
+/// never races the projection. This shadow is the interlock's source of
+/// truth for "current" mute/deafen — reading the shared `State` here would
+/// race the async projection.
+#[derive(Debug, Default)]
+struct SelfStatusInterlock {
+    muted: bool,
+    deafened: bool,
+    /// Mute state to restore when undeafening. Only meaningful while
+    /// `deafened`; captured at the deafen edge and updated by an explicit
+    /// mute while deafened (which should stick past the undeafen).
+    pre_deafen_muted: bool,
+}
+
+impl SelfStatusInterlock {
+    /// Apply a user mute/unmute request; returns the resulting
+    /// `(muted, deafened)` pair.
+    fn apply_mute(&mut self, muted: bool) -> (bool, bool) {
+        self.muted = muted;
+        if self.deafened {
+            if muted {
+                // Explicit mute while deafened sticks past the undeafen.
+                self.pre_deafen_muted = true;
+            } else {
+                // Unmuting while deafened undeafens too.
+                self.deafened = false;
+            }
+        }
+        (self.muted, self.deafened)
+    }
+
+    /// Apply a user deafen/undeafen request; returns the resulting
+    /// `(muted, deafened)` pair.
+    fn apply_deafen(&mut self, deafened: bool) -> (bool, bool) {
+        if deafened && !self.deafened {
+            self.pre_deafen_muted = self.muted;
+            self.deafened = true;
+            self.muted = true;
+        } else if !deafened && self.deafened {
+            self.deafened = false;
+            self.muted = self.pre_deafen_muted;
+        }
+        (self.muted, self.deafened)
     }
 }
 
@@ -599,6 +673,7 @@ impl<P: Platform> BackendHandle<P> {
 fn route_command(
     audio_task: &AudioTaskHandle,
     sfx_library: &crate::sfx::SfxLibrary,
+    self_status: &std::sync::Mutex<SelfStatusInterlock>,
     command_tx: &mpsc::UnboundedSender<Command>,
     command: Command,
 ) {
@@ -625,15 +700,34 @@ fn route_command(
                 audio_task.send(AudioCommand::SetVoiceMode { mode: *mode });
                 return;
             }
+            // Mute/deafen run through the interlock (see
+            // `SelfStatusInterlock`): the router derives the full
+            // post-interlock flag pair, drives the audio task with primitive
+            // per-flag commands (which no-op + skip events when unchanged),
+            // and hands the connection task the authoritative pair via
+            // `SyncSelfStatus` so the server update can't race the
+            // projection.
             Command::SetMuted { muted } => {
-                audio_task.send(AudioCommand::SetMuted { muted: *muted });
-                // Also notify connection task to inform server
-                // (don't return - let it fall through to send to connection task)
+                let (m, d) = match self_status.lock() {
+                    Ok(mut st) => st.apply_mute(*muted),
+                    Err(p) => p.into_inner().apply_mute(*muted),
+                };
+                // Undeafen (if implied) first so playback is already coming
+                // back up when the unmute lands.
+                audio_task.send(AudioCommand::SetDeafened { deafened: d });
+                audio_task.send(AudioCommand::SetMuted { muted: m });
+                let _ = command_tx.send(Command::SyncSelfStatus { muted: m, deafened: d });
+                return;
             }
             Command::SetDeafened { deafened } => {
-                audio_task.send(AudioCommand::SetDeafened { deafened: *deafened });
-                // Also notify connection task to inform server
-                // (don't return - let it fall through to send to connection task)
+                let (m, d) = match self_status.lock() {
+                    Ok(mut st) => st.apply_deafen(*deafened),
+                    Err(p) => p.into_inner().apply_deafen(*deafened),
+                };
+                audio_task.send(AudioCommand::SetDeafened { deafened: d });
+                audio_task.send(AudioCommand::SetMuted { muted: m });
+                let _ = command_tx.send(Command::SyncSelfStatus { muted: m, deafened: d });
+                return;
             }
             Command::MuteUser { user_id } => {
                 audio_task.send(AudioCommand::MuteUser { user_id: *user_id });
@@ -692,6 +786,27 @@ fn route_command(
                     let scaled: Vec<f32> = samples.iter().map(|s| s * volume).collect();
                     audio_task.send(AudioCommand::PlaySfx { samples: scaled });
                 }
+                return;
+            }
+            Command::StartMicPreview { device_id } => {
+                audio_task.send(AudioCommand::StartMicPreview {
+                    device_id: device_id.clone(),
+                });
+                return;
+            }
+            Command::StopMicPreview => {
+                audio_task.send(AudioCommand::StopMicPreview);
+                return;
+            }
+            Command::PlayOutputTestSound { device_id } => {
+                audio_task.send(AudioCommand::PlayOutputTest {
+                    device_id: device_id.clone(),
+                    samples: crate::sfx::output_test_chime(),
+                });
+                return;
+            }
+            Command::RetryAudioDevice { kind } => {
+                audio_task.send(AudioCommand::RetryDevice { kind: *kind });
                 return;
             }
             _ => {}
@@ -1789,31 +1904,15 @@ async fn run_connection_task<P: Platform>(
                         let _ = bus.chat.send(crate::ChatEvent::SystemNotice { text });
                     }
 
-                    // Audio commands are routed to audio task in BackendHandle::send()
-                    Command::SetMuted { muted } => {
-                        // Send status update to server
+                    // Post-interlock self-status pair from the command router
+                    // (see `SelfStatusInterlock`). Carries the authoritative
+                    // values, so no racy `State` read is needed here.
+                    Command::SyncSelfStatus { muted, deafened } => {
                         if transport.is_some() {
-                            let is_deafened = read_state(&state).audio.self_deafened;
                             let env = proto::Envelope {
                                 state_hash: Vec::new(),
                                 payload: Some(Payload::SetUserStatus(proto::SetUserStatus {
                                     is_muted: muted,
-                                    is_deafened,
-                                })),
-                            };
-                            send_tracked(&mut transport, &local_close, &env, &bus, &audio_task).await;
-                        }
-                    }
-
-                    Command::SetDeafened { deafened } => {
-                        // Send status update to server
-                        // Note: deafen implies mute
-                        if transport.is_some() {
-                            let is_muted = read_state(&state).audio.self_muted || deafened;
-                            let env = proto::Envelope {
-                                state_hash: Vec::new(),
-                                payload: Some(Payload::SetUserStatus(proto::SetUserStatus {
-                                    is_muted,
                                     is_deafened: deafened,
                                 })),
                             };
@@ -1821,15 +1920,21 @@ async fn run_connection_task<P: Platform>(
                         }
                     }
 
-                    // Other audio commands are routed to audio task in BackendHandle::send()
+                    // Audio commands are routed to audio task in BackendHandle::send()
                     Command::StartTransmit
                     | Command::StopTransmit
+                    | Command::SetMuted { .. }
+                    | Command::SetDeafened { .. }
                     | Command::SetInputDevice { .. }
                     | Command::SetOutputDevice { .. }
                     | Command::SetVoiceMode { .. }
                     | Command::MuteUser { .. }
                     | Command::UnmuteUser { .. }
                     | Command::RefreshAudioDevices
+                    | Command::StartMicPreview { .. }
+                    | Command::StopMicPreview
+                    | Command::PlayOutputTestSound { .. }
+                    | Command::RetryAudioDevice { .. }
                     | Command::UpdateAudioSettings { .. }
                     | Command::ResetAudioStats
                     | Command::UpdateTxPipeline { .. }
@@ -3067,5 +3172,64 @@ fn apply_state_update(update: proto::StateUpdate, bus: &crate::projection::Event
     // channel guarantees the projection sees this after the delta above.
     if !expected_hash.is_empty() {
         let _ = bus.room.send(RoomEvent::StateHashCheckpoint { expected_hash });
+    }
+}
+
+#[cfg(test)]
+mod self_status_interlock_tests {
+    use super::SelfStatusInterlock;
+
+    #[test]
+    fn deafen_implies_mute_and_undeafen_restores_unmuted() {
+        let mut st = SelfStatusInterlock::default();
+        assert_eq!(st.apply_deafen(true), (true, true), "deafen mutes");
+        assert_eq!(
+            st.apply_deafen(false),
+            (false, false),
+            "undeafen restores pre-deafen unmuted"
+        );
+    }
+
+    #[test]
+    fn explicit_mute_sticks_past_undeafen() {
+        let mut st = SelfStatusInterlock::default();
+        st.apply_mute(true);
+        st.apply_deafen(true);
+        assert_eq!(
+            st.apply_deafen(false),
+            (true, false),
+            "was muted before deafen — stays muted"
+        );
+
+        // Muting *during* the deafen sticks too.
+        let mut st = SelfStatusInterlock::default();
+        st.apply_deafen(true);
+        st.apply_mute(true);
+        assert_eq!(
+            st.apply_deafen(false),
+            (true, false),
+            "explicit mute while deafened sticks"
+        );
+    }
+
+    #[test]
+    fn unmute_while_deafened_undeafens() {
+        let mut st = SelfStatusInterlock::default();
+        st.apply_deafen(true);
+        assert_eq!(
+            st.apply_mute(false),
+            (false, false),
+            "cannot transmit while unable to hear"
+        );
+    }
+
+    #[test]
+    fn redundant_requests_are_stable() {
+        let mut st = SelfStatusInterlock::default();
+        st.apply_deafen(true);
+        assert_eq!(st.apply_deafen(true), (true, true), "double deafen is idempotent");
+        st.apply_deafen(false);
+        assert_eq!(st.apply_deafen(false), (false, false), "double undeafen is idempotent");
+        assert_eq!(st.apply_mute(false), (false, false), "unmute while unmuted is a no-op");
     }
 }

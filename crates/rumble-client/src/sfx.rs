@@ -406,6 +406,45 @@ impl SfxLibrary {
     }
 }
 
+/// The Devices-tab output-test chime: a friendly three-note major-triad
+/// arpeggio (C5 → E5 → G5), a bit longer and louder than the notification
+/// cues so it's unambiguous through a speaker the user is checking.
+/// Generated fresh per press — it's ~0.5 s of f32 PCM, not worth caching.
+pub fn output_test_chime() -> Vec<f32> {
+    mix_tones(
+        &[
+            Tone {
+                waveform: Waveform::Sine,
+                frequency: 523.0,
+                end_frequency: None,
+                amplitude: 0.5,
+                envelope: Envelope::percussive(0.005, 0.13),
+                duration: 0.14,
+                delay: 0.0,
+            },
+            Tone {
+                waveform: Waveform::Sine,
+                frequency: 659.0,
+                end_frequency: None,
+                amplitude: 0.5,
+                envelope: Envelope::percussive(0.005, 0.13),
+                duration: 0.14,
+                delay: 0.15,
+            },
+            Tone {
+                waveform: Waveform::Sine,
+                frequency: 784.0,
+                end_frequency: None,
+                amplitude: 0.5,
+                envelope: Envelope::percussive(0.005, 0.2),
+                duration: 0.22,
+                delay: 0.3,
+            },
+        ],
+        SAMPLE_RATE,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

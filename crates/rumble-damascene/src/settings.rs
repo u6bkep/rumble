@@ -412,6 +412,12 @@ pub enum SettingsOutcome {
     },
     RefreshDevices,
     ResetStats,
+    /// Play a short chime through the (pending) dropdown-selected output
+    /// device so the user can verify it before saving. `None` = system
+    /// default.
+    PlayOutputTest {
+        device_id: Option<String>,
+    },
     /// Spawn the OS folder picker and update `download_dir` when
     /// the user picks a destination. Async; the App keeps the
     /// dialog open while the picker is showing.
@@ -451,6 +457,7 @@ const KEY_COPY_PUBKEY: &str = "settings:conn:copy-pubkey";
 const KEY_INPUT_DEVICE: &str = "settings:dev:input";
 const KEY_OUTPUT_DEVICE: &str = "settings:dev:output";
 const KEY_REFRESH_DEVICES: &str = "settings:dev:refresh";
+const KEY_OUTPUT_TEST: &str = "settings:dev:output-test";
 
 const KEY_VOICE_MODE_TABS: &str = "settings:voice:mode";
 const KEY_BITRATE_TABS: &str = "settings:voice:bitrate";
@@ -624,10 +631,19 @@ pub fn render(
         tab = SettingsTab::Connection;
     }
 
+    // Whether any push-to-talk shortcut row could plausibly fire. On
+    // Wayland the portal owns key assignment, so a row's presence is the
+    // best signal we have; elsewhere the row must actually carry a binding.
+    let ptt_bound = pending
+        .keyboard
+        .shortcuts
+        .iter()
+        .any(|e| matches!(e.function, HotkeyFunction::PushToTalk) && (e.binding.is_some() || hotkeys.is_wayland()));
+
     let body = match tab {
         SettingsTab::Connection => connection::render_connection(pending, identity),
         SettingsTab::Devices => devices::render_devices(pending, &app_state.audio, meter),
-        SettingsTab::Voice => voice::render_voice(pending),
+        SettingsTab::Voice => voice::render_voice(pending, ptt_bound),
         SettingsTab::Processing => {
             processing::render_processing(pending, meter, outputs, processor_registry, selection)
         }
@@ -1500,6 +1516,12 @@ pub fn handle_event(
     }
     if event.is_click_or_activate(KEY_STATS_RESET) {
         return SettingsOutcome::ResetStats;
+    }
+    if event.is_click_or_activate(KEY_OUTPUT_TEST) {
+        // Test the *pending* dropdown selection, not the applied device —
+        // that's the device the user is trying to verify.
+        let device_id = state.pending.as_ref().and_then(|p| p.output_device.clone());
+        return SettingsOutcome::PlayOutputTest { device_id };
     }
 
     let pending = match state.pending.as_mut() {
